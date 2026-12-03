@@ -286,11 +286,16 @@ thread_local uintptr_t smash::g_arena_stack_base = 0;
 
 __attribute__((tls_model("initial-exec")))
 thread_local uintptr_t smash::g_arena_entry_frame = 0;
+
+__attribute__((tls_model("initial-exec")))
+thread_local uintptr_t smash::g_arena_stack_lo = 0;
 #endif  // !SMASH_USE_TSD
 
 #if !defined(SMASH_USE_TSD)
 __attribute__((tls_model("initial-exec")))
 thread_local smash::ArenaMemo smash::g_arena_memo[smash::kArenaMemoSlots] = {};
+__attribute__((tls_model("initial-exec")))
+thread_local smash::ArenaMemo smash::g_arena_site_memo[smash::kArenaSiteMemoSlots] = {};
 #endif
 
 // ── Syscall interposition for kernel buffer compatibility ────────────────────
@@ -1498,6 +1503,20 @@ struct SmashFastRedirect : SmashRedirect {
     [[gnu::noinline]] static void* mallocFull(size_t sz) { return SmashRedirect::malloc(sz); }
     [[gnu::noinline]] static void freeFull(void* p) { SmashRedirect::free(p); }
 
+    // Lean-path allocation for an RA memoized as a malloc wrapper's: peel to
+    // the call site behind it (peelWrapperMemo) and allocate from that site's
+    // arena; anything that does not resolve takes the full path, measuring
+    // depth from the lean entry's frame as usual.
+    [[gnu::noinline]] static void* mallocWrapped(size_t sz, smash::ThreadCache* tc, uint8_t sc,
+                                                 uintptr_t ra, uintptr_t frame,
+                                                 const smash::ArenaMemo* m0) {
+        using namespace smash;
+        if (const ArenaMemo* m = peelWrapperMemo(ra, sc, frame, *m0)) [[likely]]
+            if (void* p = tc->allocate(sc, m->base)) [[likely]] return p;
+        g_arena_entry_frame = frame;
+        return mallocFull(sz);
+    }
+
     [[gnu::always_inline]] static void* malloc(size_t sz) {
         using namespace smash;
         ThreadCache* tc = g_fast_tc;
@@ -1510,10 +1529,17 @@ struct SmashFastRedirect : SmashRedirect {
             const uint8_t sc = sizeToClass(sz);
             const uintptr_t frame = currentStackPointer();
             const uintptr_t key = arenaMemoKey(ra, sc, arenaKeyDepth(frame));
-            const size_t slot = (key * 0x9E3779B97F4A7C15ULL >> 56) & (kArenaMemoSlots - 1);
-            const ArenaMemo& m = g_arena_memo[slot];
-            if (ra && m.valid && m.key == key) [[likely]] {
-                if (void* p = tc->allocate(sc, m.base)) [[likely]] return p;
+            const ArenaMemo* m = arenaMemoFind(arenaMemoSet(g_arena_memo, key), key);
+            if (ra && m) [[likely]] {
+                if (m->kind == kArenaMemoDirect) [[likely]] {
+                    if (void* p = tc->allocate(sc, m->base)) [[likely]] return p;
+                } else if (m->kind == kArenaMemoWrapper) {
+                    // A malloc-wrapper RA: route on the call site behind it.
+                    // Tail call, so this path keeps needing no callee-saved
+                    // registers (inlining the peel cost every malloc four
+                    // push/pop pairs).
+                    return mallocWrapped(sz, tc, sc, ra, frame, m);
+                }
             }
             // Measure depth from this frame on the full path too (see
             // takeArenaEntryFrame), so it fills the memo under this key.

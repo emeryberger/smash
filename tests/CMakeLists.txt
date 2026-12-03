@@ -599,6 +599,45 @@ else()
 endif()
 set_tests_properties(test_arena_routing PROPERTIES TIMEOUT 30)
 
+# Call-site routing THROUGH malloc wrappers (src/core/wrapper_routing.h): the
+# call sites behind zmalloc / zstrdup->zmalloc / zcalloc / a large zmalloc /
+# a user-listed wrapper must spread over arenas ("on"), and collapse into one
+# with the kill switch ("off") or when the wrapper is not on the name list
+# ("list"), and stay collapsed by default (opt-in: "default"). Built without frame pointers: peeling must not need them. Full
+# and large-only mode (large-only checks only the large group).
+add_executable(wrapper_routing_test wrapper_routing_test.cpp)
+set_target_properties(wrapper_routing_test PROPERTIES CXX_STANDARD 20)
+target_compile_options(wrapper_routing_test PRIVATE -O2 -fomit-frame-pointer)
+target_link_libraries(wrapper_routing_test PRIVATE ${CMAKE_DL_LIBS})
+if(APPLE)
+  set(_wr_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+else()
+  set(_wr_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+endif()
+foreach(lo 0 1)
+  if(lo)
+    set(_wr_sfx "_large_only")
+  else()
+    set(_wr_sfx "")
+  endif()
+  foreach(c "on|SMASH_WRAPPER_ROUTING=1|SMASH_WRAPPER_SYMS=app_alloc" "off|SMASH_WRAPPER_ROUTING=0|X=1" "list|SMASH_WRAPPER_ROUTING=1|X=1" "default|X=1|X=2")
+    string(REPLACE "|" ";" _parts "${c}")
+    list(GET _parts 0 _m)
+    list(GET _parts 1 _e)
+    list(GET _parts 2 _e2)
+    add_test(
+      NAME test_wrapper_routing_${_m}${_wr_sfx}
+      COMMAND ${CMAKE_COMMAND} -E env --unset=SMASH_WRAPPER_SYMS --unset=SMASH_WRAPPER_ROUTING
+        ${_wr_pre}
+        "SMASH_LARGE_ONLY=${lo}"
+        "SMASH_CPU_ARENA=0"
+        "${_e}" "${_e2}"
+        $<TARGET_FILE:wrapper_routing_test> ${_m}
+    )
+    set_tests_properties(test_wrapper_routing_${_m}${_wr_sfx} PROPERTIES TIMEOUT 30)
+  endforeach()
+endforeach()
+
 # SMASH_TRACK_EXTERNAL unset = auto: external mappings are compressed iff
 # smash reclaims through userfaultfd. Linux: expectation detected (is smash's
 # uffd open), plus SMASH_UFFD=0 -> off; macOS: off. Both modes. --unset keeps

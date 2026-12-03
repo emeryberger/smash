@@ -18,6 +18,7 @@
 #include "compress/compressor_thread.h"
 #include "util/bitops.h"
 #include "util/safe_printf.h"  // allocation-free snprintf for malloc-path diagnostics
+#include "core/wrapper_routing.h"  // peel malloc wrappers for call-site routing
 #include <alloc8/alloc8.h>     // alloc8_caller_ra: app allocation site captured at wrapper entry
 #include <cstddef>
 #include <cstdint>
@@ -118,8 +119,17 @@ extern std::atomic<WaitUnpinFn> g_smash_wait_unpin;
 // Per-thread memo of callsiteArena()'s result, keyed on (ra, size class); see
 // callsiteArena(). Shared by the inlined hit path and the out-of-line miss
 // path: a thread_local below, or a ThreadState field on macOS arm64.
-struct ArenaMemo { uintptr_t key; uint8_t base; bool valid; };
-inline constexpr size_t kArenaMemoSlots = 256;  // power of 2
+// kind: 0 = empty, kArenaMemoDirect = `base` is the arena, kArenaMemoWrapper =
+// `key`'s RA is a malloc-wrapper RA: peel it (wrapper_routing.h) using
+// d_slot (offset from the measured SP to the slot holding the RA; only
+// meaningful for the RA alloc8 captured) and delta (offset from that slot to
+// the slot holding the wrapper's own return address). 16 bytes either way.
+struct ArenaMemo { uintptr_t key; uint8_t base; uint8_t kind; uint16_t d_slot; int32_t delta; };
+inline constexpr uint8_t kArenaMemoDirect = 1;
+inline constexpr uint8_t kArenaMemoWrapper = 2;
+inline constexpr uint16_t kArenaMemoNoSlot = 0xFFFF;
+inline constexpr size_t kArenaMemoSlots = 512;  // power of 2; 2-way: 256 sets
+inline constexpr size_t kArenaSiteMemoSlots = 512;  // power of 2; see siteMemoSlot()
 
 #include "util/tsd_slot.h"
 #if defined(SMASH_USE_TSD)
@@ -139,12 +149,14 @@ struct ThreadState {
     ThreadCache* fast_tc = nullptr;     // see g_fast_tc
     uintptr_t arena_stack_base = 0;
     uintptr_t arena_entry_frame = 0;    // see g_arena_entry_frame
+    uintptr_t arena_stack_lo = 0;       // see g_arena_stack_lo
     int full_mode_cached = -1;
     uint64_t magic = kThreadStateMagic; // identifies our object in the slot
     ThreadState* next_free = nullptr;   // free-list link after thread exit
     // callsiteArena() memo, read on every small malloc. Last, so the hot
     // scalars above share cache lines; zeroed (all invalid) on (re)use.
     ArenaMemo arena_memo[kArenaMemoSlots] = {};
+    ArenaMemo arena_site_memo[kArenaSiteMemoSlots] = {};
 };
 static_assert(offsetof(ThreadState, caller_ra) == 0, "caller_ra must be first");
 
@@ -165,7 +177,9 @@ void threadStateAtforkChild();
 #define g_full_mode_cached (::smash::threadState()->full_mode_cached)
 #define g_arena_stack_base (::smash::threadState()->arena_stack_base)
 #define g_arena_entry_frame (::smash::threadState()->arena_entry_frame)
+#define g_arena_stack_lo   (::smash::threadState()->arena_stack_lo)
 #define g_arena_memo       (::smash::threadState()->arena_memo)
+#define g_arena_site_memo  (::smash::threadState()->arena_site_memo)
 #else
 extern __attribute__((tls_model("initial-exec")))
     thread_local ThreadCache* g_thread_cache;
@@ -200,12 +214,51 @@ extern __attribute__((tls_model("initial-exec")))
     thread_local uintptr_t g_arena_stack_base;
 extern __attribute__((tls_model("initial-exec")))
     thread_local uintptr_t g_arena_entry_frame;
+// Lowest address of the thread's stack (0 = unknown). Read only when peeling
+// malloc wrappers (wrapper_routing.h): stack reads are confined to
+// [g_arena_stack_lo, g_arena_stack_base), so an allocation on a signal
+// alternate stack or a coroutine stack never peels.
+extern __attribute__((tls_model("initial-exec")))
+    thread_local uintptr_t g_arena_stack_lo;
 #endif  // SMASH_USE_TSD
 
 #if !defined(SMASH_USE_TSD)
 extern __attribute__((tls_model("initial-exec")))
     thread_local ArenaMemo g_arena_memo[kArenaMemoSlots];
+extern __attribute__((tls_model("initial-exec")))
+    thread_local ArenaMemo g_arena_site_memo[kArenaSiteMemoSlots];
 #endif
+
+// The routing memos are two-way set associative: a key maps to the pair of
+// entries at set (key * golden) >> (64 - log2(sets)); way 0 holds the most
+// recently inserted key. Direct-mapped, two hot call sites whose keys shared
+// a slot evicted each other on every allocation and sent both down the slow
+// path (measured: 64 sites -> ~1/3 of all mallocs took the slow path). The
+// second way is only probed when way 0 misses.
+//
+// Set index: multiply, fold the high half into the low half, take low bits.
+// Plain Fibonacci hashing (top bits of key * golden) clusters arithmetic
+// progressions of keys -- e.g. call sites in same-sized functions 0x30 or
+// 0x90 bytes apart, measured putting 3+ hot keys in one set (13 overfull sets
+// for 64 such sites) -- which is exactly the shape macro-generated or
+// templated allocation sites take.
+template <size_t N>
+[[gnu::always_inline]] inline ArenaMemo* arenaMemoSet(ArenaMemo (&tab)[N], uintptr_t key) {
+    static_assert(N >= 4 && (N & (N - 1)) == 0, "memo size must be a power of 2");
+    uint64_t x = key * 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 32;
+    return &tab[(x & (N / 2 - 1)) * 2];
+}
+[[gnu::always_inline]] inline const ArenaMemo* arenaMemoFind(const ArenaMemo* set, uintptr_t key) {
+    if (set[0].key == key) [[likely]] return &set[0];
+    if (set[1].key == key) return &set[1];
+    return nullptr;
+}
+inline void arenaMemoPut(ArenaMemo* set, const ArenaMemo& v) {
+    if (set[0].key == v.key || set[0].kind == 0) set[0] = v;
+    else if (set[1].key == v.key) set[1] = v;
+    else { set[1] = set[0]; set[0] = v; }
+}
 
 // Resolve the thread's true stack base once and cache it in g_arena_stack_base.
 // Cold: only the first allocation per thread (plus any reentrant allocations the
@@ -221,20 +274,28 @@ inline uintptr_t computeThreadStackBase(uintptr_t frame) {
     if (computing) return frame;
     computing = true;
     uintptr_t base = frame;
+    uintptr_t lo = 0;
 #if defined(__APPLE__)
     // Returns the base (highest address); allocation-free.
-    if (void* b = pthread_get_stackaddr_np(pthread_self()))
+    if (void* b = pthread_get_stackaddr_np(pthread_self())) {
         base = reinterpret_cast<uintptr_t>(b);
+        size_t sz = pthread_get_stacksize_np(pthread_self());
+        if (sz && sz < base) lo = base - sz;
+    }
 #elif defined(__linux__)
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) == 0) {
         void* addr = nullptr; size_t size = 0;
-        if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr && size)
+        if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr && size) {
             base = reinterpret_cast<uintptr_t>(addr) + size;  // low addr + size = top
+            lo = reinterpret_cast<uintptr_t>(addr);
+        }
         pthread_attr_destroy(&attr);
     }
 #endif
-    if (base < frame) base = frame;   // sanity: base is the highest (shallowest) addr
+    if (base < frame) { base = frame; lo = 0; }   // sanity: base is the highest addr
+    if (lo > frame) lo = 0;                       // not on the stack we resolved
+    g_arena_stack_lo = lo;
     g_arena_stack_base = base;
     computing = false;
     return base;
@@ -315,6 +376,41 @@ inline uint8_t arenaDepthBucket(uintptr_t sp) {
 [[gnu::always_inline]]
 inline uintptr_t arenaMemoKey(uintptr_t ra, uint8_t sc, uint8_t depth) {
     return ra ^ (static_cast<uintptr_t>(sc) << 56) ^ (static_cast<uintptr_t>(depth) << 48);
+}
+
+// `ra` hit a kArenaMemoWrapper entry `m0`: it is a malloc-wrapper RA whose
+// peeling offsets are memoized. Recover the call site behind it with two
+// stack loads per wrapper level (wrapper_routing.h) and return that site's
+// kArenaMemoDirect entry in the site memo, or nullptr if any check fails:
+// the RA is not where this entry path keeps it, a load would leave the
+// thread's stack (signal / coroutine stack), or the site is not memoized
+// yet. The caller then takes the slow path, which re-resolves and validates
+// every recovered address; a site-memo hit therefore implies the loaded word
+// is a return address the slow path has already validated.
+[[gnu::always_inline]]
+inline const ArenaMemo* peelWrapperMemo(uintptr_t ra, uint8_t sc, uintptr_t sp,
+                                        const ArenaMemo& m0) {
+    const uintptr_t hi = g_arena_stack_base;
+    const uintptr_t lo = g_arena_stack_lo;
+    if (m0.d_slot == kArenaMemoNoSlot || sp < lo || sp >= hi || !lo) [[unlikely]] return nullptr;
+    uintptr_t slot = sp + m0.d_slot;
+    if (slot + 8 > hi || wraproute::stripRA(wraproute::loadWord(slot)) != ra) [[unlikely]]
+        return nullptr;
+    const uint8_t kd = arenaKeyDepth(sp);
+    int32_t delta = m0.delta;
+    for (int lvl = 0; lvl < wraproute::kMaxLevels; ++lvl) {
+        const uintptr_t nslot = slot + static_cast<uintptr_t>(delta);
+        if (nslot + 8 > hi) [[unlikely]] return nullptr;
+        const uintptr_t nra = wraproute::stripRA(wraproute::loadWord(nslot));
+        const uintptr_t k = arenaMemoKey(nra, sc, kd);
+        const ArenaMemo* m = arenaMemoFind(arenaMemoSet(g_arena_site_memo, k), k);
+        if (!m) return nullptr;
+        if (m->kind == kArenaMemoDirect) [[likely]] return m;
+        if (m->kind != kArenaMemoWrapper) return nullptr;
+        slot = nslot;
+        delta = m->delta;
+    }
+    return nullptr;
 }
 
 // Frame to measure depth from in the full malloc path (see above).
@@ -828,6 +924,26 @@ class SmashHeap {
 
     Slab& slab(uint8_t arena, uint8_t sc) { return slabs_[arena * kNumClasses + sc]; }
 
+    // Per-thread memo set for a routing key (see arenaMemoSet).
+    [[gnu::always_inline]]
+    static ArenaMemo* arenaMemoSlot(uintptr_t key) { return arenaMemoSet(g_arena_memo, key); }
+    // Second memo for the call sites recovered behind malloc wrappers (and the
+    // intermediate wrappers of a nested chain). Separate from g_arena_memo so
+    // the dozen hot wrapper entries are never evicted by the many sites behind
+    // them, which would send every wrapped allocation down the slow path.
+    [[gnu::always_inline]]
+    static ArenaMemo* siteMemoSlot(uintptr_t key) { return arenaMemoSet(g_arena_site_memo, key); }
+
+    [[gnu::always_inline]]
+    uint8_t memoArena(const ArenaMemo& m, uint8_t sc) {
+        uint8_t base = m.base;
+        if constexpr (kColdArenaFeedback) {
+            if (cold_bias_[base * kNumClasses + sc].load(std::memory_order_relaxed))
+                return static_cast<uint8_t>(base + getNumArenas());
+        }
+        return base;
+    }
+
     // Hot path: the memo hit, inlined into malloc. Everything else (hashing,
     // stable call-site resolution, tracing) is in callsiteArenaSlow(), so the
     // malloc fast path no longer pays that function's frame setup, callee-saved
@@ -837,82 +953,28 @@ class SmashHeap {
     uint8_t callsiteArena(uint8_t sc, uintptr_t ra, uintptr_t sp) {
 #if !defined(SMASH_ABLATION_NO_CALLSITE_ARENA) && !defined(SMASH_NO_ARENA_MEMO)
         const uintptr_t memo_key = arenaMemoKey(ra, sc, arenaKeyDepth(sp));
-        const size_t memo_slot =
-            (memo_key * 0x9E3779B97F4A7C15ULL >> 56) & (kArenaMemoSlots - 1);
-        const ArenaMemo& memo = g_arena_memo[memo_slot];
-        if (memo.valid && memo.key == memo_key) [[likely]] {
-            uint8_t base = memo.base;
-            if constexpr (kColdArenaFeedback) {
-                if (cold_bias_[base * kNumClasses + sc].load(std::memory_order_relaxed))
-                    return static_cast<uint8_t>(base + getNumArenas());
-            }
-            return base;
+        if (const ArenaMemo* memo = arenaMemoFind(arenaMemoSlot(memo_key), memo_key)) [[likely]] {
+            if (memo->kind == kArenaMemoDirect) [[likely]] return memoArena(*memo, sc);
+            if (memo->kind == kArenaMemoWrapper) return callsiteArenaWrapped(sc, ra, sp, *memo);
         }
 #endif
         return callsiteArenaSlow(sc, ra, sp);
     }
 
-    [[gnu::noinline, gnu::cold]]
-    uint8_t callsiteArenaSlow(uint8_t sc, uintptr_t ra, uintptr_t sp) {
-        const uint8_t depth_bucket = arenaDepthBucket(sp);
-#ifdef SMASH_ABLATION_NO_CALLSITE_ARENA
-        (void)ra;
-        uint8_t base = 0;
-#else
-#if !defined(SMASH_NO_ARENA_MEMO)
-        // Per-op fast path: the arena `base` for a given (ra, sc) is a pure
-        // deterministic function of (stable_ra, depth_bucket, sc) — but the
-        // murmur3 finalizer that computes it is a chain of dependent 64-bit
-        // multiplies that stalls the pipeline on EVERY malloc (measured: 1-thread
-        // IPC 1.26 vs glibc 1.66, the whole contention-free deficit — see PLAN).
-        // Memoize `base` in a tiny direct-mapped TLS cache keyed on (ra, sc, SP
-        // bucket) so the hash runs once per call-site/class/depth per thread.
-        // Routing is unchanged: within a thread the SP bucket determines
-        // depth_bucket (see arenaDepthBucket), so the key determines the arena.
-        // The cold-bias check below is intentionally NOT memoized (must stay live).
-        // (Memo hit is handled inline in callsiteArena(); this re-check is
-        // the miss path's own lookup so it can fill the same slot below.)
-        const uintptr_t memo_key = arenaMemoKey(ra, sc, arenaKeyDepth(sp));
-        const size_t memo_slot =
-            (memo_key * 0x9E3779B97F4A7C15ULL >> 56) & (kArenaMemoSlots - 1);
-        ArenaMemo& memo = g_arena_memo[memo_slot];
-        if (memo.valid && memo.key == memo_key) [[likely]] {
-            uint8_t base = memo.base;
-            if constexpr (kColdArenaFeedback) {
-                if (cold_bias_[base * kNumClasses + sc].load(std::memory_order_relaxed))
-                    return static_cast<uint8_t>(base + getNumArenas());
-            }
-            return base;
-        }
+#if !defined(SMASH_ABLATION_NO_CALLSITE_ARENA) && !defined(SMASH_NO_ARENA_MEMO)
+    // `ra` is a malloc-wrapper RA with memoized peeling offsets: see
+    // peelWrapperMemo(). Any failed check defers to the slow path.
+    [[gnu::noinline]]
+    uint8_t callsiteArenaWrapped(uint8_t sc, uintptr_t ra, uintptr_t sp, const ArenaMemo& m0) {
+        if (const ArenaMemo* m = peelWrapperMemo(ra, sc, sp, m0)) [[likely]]
+            return memoArena(*m, sc);
+        return callsiteArenaSlow(sc, ra, sp);
+    }
 #endif
-        // LLAMA-style stack hash [Maas et al., ASPLOS 2020]:
-        // hash(return_address, stack_depth, object_size).
-        //
-        // The return address is captured at the alloc8 wrapper entry
-        // (alloc8_caller_ra, read via appCallerRA()) — the only frame where
-        // __builtin_return_address(0) unambiguously names the application's
-        // call site regardless of inlining/LTO/tail-call decisions.
-        //
-        // ASLR-resilient: stableCallsiteHash() resolves the return address
-        // to an offset within its shared object via dladdr(), with caching.
-        uint32_t stable_ra = stableCallsiteHash(ra);
 
-        // Compute the stack-depth bucket: the current frame's offset below the
-        // thread's TRUE stack base (threadStackBase(), cached in the initial-exec
-        // TLS g_arena_stack_base). Anchoring to a fixed base makes depth an
-        // ASLR-invariant, history-free function of the call path — see the
-        // g_arena_stack_base declaration for why the old drifting reference was
-        // replaced.
-        //
-        // SMASH_ABLATION_NO_DEPTH (off by default): drop the LLAMA stack-depth
-        // component so the arena becomes hash(RA, size_class) only. This is a
-        // measurement gate for quantifying how much depth segregation buys on
-        // sub-page objects; production always builds with depth ON. Do NOT make
-        // this the default — see feedback_llama_segregation.
-        // depth_bucket: computed by the caller (arenaDepthBucket) from the
-        // allocation's entry frame, in 2^kArenaDepthShift-byte units, anchored
-        // to the thread's true stack base (ASLR-invariant, no history drift).
-
+    // Arena for a routing hash input: LLAMA-style stack hash [Maas et al.,
+    // ASPLOS 2020] hash(call site, stack depth, size class).
+    uint8_t arenaFromHash(uint32_t stable_ra, uint8_t depth_bucket, uint8_t sc) {
         // Mix with murmur3 finalizer to spread closely-spaced addresses
         // across arenas. Without this, adjacent noinline functions (differing
         // by ~32 bytes in .text) hash to the same arena because the low bits
@@ -977,51 +1039,155 @@ class SmashHeap {
         arena_alloc_count_[base * kNumClasses + sc]
             .fetch_add(1, std::memory_order_relaxed);
 #endif
-#if !defined(SMASH_NO_ARENA_MEMO) && !defined(SMASH_POWER_OF_TWO_CHOICES)
-        // Cache the computed base for this (ra, sc). Not done under
-        // power-of-two-choices, where base depends on live per-arena load.
-        memo.base = base;
-        memo.key = memo_key;
-        memo.valid = true;
-#endif
-#endif
-#ifndef SMASH_ABLATION_NO_CALLSITE_ARENA
-        // SMASH_ARENA_TRACE=1: print the first 32 distinct return addresses
-        // seen by arena routing, with their resolved image + offset and the
-        // arena chosen. Diagnostic for verifying that app call sites (not
-        // wrapper-internal addresses) reach the router on a given
-        // platform/compiler/LTO combination. Zero cost when unset beyond one
-        // predicted branch.
+        return base;
+    }
+
+    // SMASH_ARENA_TRACE=1: print one line per distinct (call site, size
+    // class, depth bucket) reaching arena routing, up to SMASH_ARENA_TRACE_MAX
+    // (default 4096) lines: the RA alloc8 captured, the call site recovered
+    // behind any malloc wrappers (fin=, lvl= wrappers peeled), both resolved
+    // to image + offset, and two arenas: arena= is the routing decision,
+    // arena_ra= is what routing on the captured RA alone would pick (the
+    // pre-wrapper-routing behaviour), so one run measures routing purity both
+    // ways. Diagnostic for verifying that app call sites (not wrapper-internal
+    // addresses) reach the router. Zero cost when unset beyond one predicted
+    // branch on the slow path.
+    static int arenaTraceEnabled() {
         static int trace_arena = []{
             const char* v = std::getenv("SMASH_ARENA_TRACE");
             return (v && v[0] == '1') ? 1 : 0;
         }();
-        if (trace_arena) [[unlikely]] {
-            static uintptr_t seen[32];
-            static std::atomic<int> nseen{0};
-            int n = nseen.load(std::memory_order_relaxed);
-            bool found = false;
-            for (int i = 0; i < n && i < 32; ++i)
-                if (seen[i] == ra) { found = true; break; }
-            if (!found && n < 32) {
-                seen[n] = ra;
-                nseen.store(n + 1, std::memory_order_relaxed);
-                Dl_info info{};
-                const char* fn = "?";
-                uintptr_t off = 0;
-                if (dladdr(reinterpret_cast<void*>(ra), &info) && info.dli_fbase) {
-                    fn = info.dli_fname ? info.dli_fname : "?";
-                    off = ra - reinterpret_cast<uintptr_t>(info.dli_fbase);
+        return trace_arena;
+    }
+
+    [[gnu::noinline, gnu::cold]]
+    void arenaTrace(const wraproute::Chain& chain, uint8_t sc, uint8_t depth_bucket,
+                    uint8_t kd, uint8_t arena, uint8_t arena_ra) {
+        static Spinlock lock;
+        static uint64_t* keys = nullptr;
+        static size_t cap = 0, max_lines = 0, n = 0;
+        const uintptr_t fin = chain.final_ra;
+        const uint64_t key = arenaMemoKey(fin, sc, kd) | 1;   // never 0
+        {
+            LockGuard g(lock);
+            if (!keys) {
+                const char* m = std::getenv("SMASH_ARENA_TRACE_MAX");
+                long v = m ? std::atol(m) : 4096;
+                if (v <= 0) v = 4096;
+                if (v > (1 << 20)) v = 1 << 20;
+                max_lines = static_cast<size_t>(v);
+                cap = 64;
+                while (cap < 2 * max_lines) cap <<= 1;
+                keys = static_cast<uint64_t*>(BootstrapAlloc::instance().allocateZeroed(
+                    cap * sizeof(uint64_t), alignof(uint64_t)));
+                if (!keys) { cap = 0; return; }
+            }
+            if (!cap || n >= max_lines) return;
+            size_t i = (key * 0x9E3779B97F4A7C15ULL) & (cap - 1);
+            while (keys[i] != 0) {
+                if (keys[i] == key) return;
+                i = (i + 1) & (cap - 1);
+            }
+            keys[i] = key;
+            ++n;
+        }
+        auto where = [](uintptr_t a, uintptr_t* off) -> const char* {
+            Dl_info info{};
+            *off = 0;
+            if (dladdr(reinterpret_cast<void*>(a), &info) && info.dli_fbase) {
+                *off = a - reinterpret_cast<uintptr_t>(info.dli_fbase);
+                return info.dli_fname ? info.dli_fname : "?";
+            }
+            return "?";
+        };
+        uintptr_t off = 0, foff = 0;
+        const char* in = where(chain.ra[0], &off);
+        const char* fin_in = chain.levels ? where(fin, &foff) : in;
+        if (!chain.levels) foff = off;
+        char buf[512];
+        int len = smash::safe_snprintf(buf, sizeof(buf),
+            "[arena-trace] pid=%d ra=%p off=0x%lx fin=%p foff=0x%lx lvl=%d wrap=%d sc=%d depth=%d "
+            "arena=%d arena_ra=%d in=%s fin_in=%s\n",
+            (int)getpid(), (void*)chain.ra[0], (unsigned long)off, (void*)fin, (unsigned long)foff,
+            chain.levels, chain.wrapper ? 1 : 0, (int)sc, (int)depth_bucket, (int)arena,
+            (int)arena_ra, in, fin_in);
+        if (len > 0) (void)!::write(2, buf, (size_t)len);
+    }
+
+    [[gnu::noinline, gnu::cold]]
+    uint8_t callsiteArenaSlow(uint8_t sc, uintptr_t ra, uintptr_t sp) {
+        const uint8_t depth_bucket = arenaDepthBucket(sp);
+#ifdef SMASH_ABLATION_NO_CALLSITE_ARENA
+        (void)ra;
+        uint8_t base = 0;
+#else
+        // The return address is captured at the alloc8 wrapper entry
+        // (alloc8_caller_ra, read via appCallerRA()) — the only frame where
+        // __builtin_return_address(0) unambiguously names the application's
+        // call site regardless of inlining/LTO/tail-call decisions. When that
+        // site is itself a malloc wrapper (zmalloc, g_malloc, ...), peel it:
+        // route on the wrapper's caller instead (wrapper_routing.h).
+        //
+        // depth_bucket: the current frame's offset below the thread's TRUE
+        // stack base (threadStackBase(), cached in the initial-exec TLS
+        // g_arena_stack_base), in 2^kArenaDepthShift-byte units. Anchoring to a
+        // fixed base makes depth an ASLR-invariant, history-free function of
+        // the call path — see the g_arena_stack_base declaration for why the
+        // old drifting reference was replaced. SMASH_ABLATION_NO_DEPTH (off by
+        // default) drops it; production always builds with depth ON. Do NOT
+        // make that the default — see feedback_llama_segregation.
+        const uint8_t kd = arenaKeyDepth(sp);
+        const bool peel = wraproute::enabled();
+        const bool trace = arenaTraceEnabled();
+        wraproute::Chain chain;
+        if (peel || trace) {
+            (void)threadStackBase();   // stack bounds (also under SMASH_ABLATION_NO_DEPTH)
+            wraproute::resolve(ra, sp, g_arena_stack_lo, g_arena_stack_base, chain);
+        }
+        else
+            chain.ra[0] = chain.final_ra = ra;
+        const uintptr_t route_ra = peel ? chain.final_ra : ra;
+
+        // ASLR-resilient: stableCallsiteHash() resolves the return address
+        // to an offset within its shared object, with caching.
+        uint8_t base = arenaFromHash(stableCallsiteHash(route_ra), depth_bucket, sc);
+
+#if !defined(SMASH_NO_ARENA_MEMO) && !defined(SMASH_POWER_OF_TWO_CHOICES)
+        // Per-op fast path: the arena `base` is a pure deterministic function
+        // of (site, depth_bucket, sc) — but the murmur3 finalizer that
+        // computes it is a chain of dependent 64-bit multiplies that stalls
+        // the pipeline on EVERY malloc (measured: 1-thread IPC 1.26 vs glibc
+        // 1.66, the whole contention-free deficit — see PLAN). Memoize it in a
+        // tiny direct-mapped TLS cache keyed on (ra, sc, SP bucket) so the hash
+        // runs once per call-site/class/depth per thread. Within a thread the
+        // SP bucket determines depth_bucket (see arenaDepthBucket), so the key
+        // determines the arena. The cold-bias check is intentionally NOT
+        // memoized (must stay live). Not done under power-of-two-choices,
+        // where base depends on live per-arena load.
+        if (chain.stable) {
+            if (peel && chain.levels > 0) {
+                const uintptr_t k0 = arenaMemoKey(ra, sc, kd);
+                arenaMemoPut(arenaMemoSlot(k0), {k0, 0, kArenaMemoWrapper,
+                             static_cast<uint16_t>(chain.d_slot), chain.delta[0]});
+                for (int i = 1; i < chain.levels; ++i) {
+                    const uintptr_t ki = arenaMemoKey(chain.ra[i], sc, kd);
+                    arenaMemoPut(siteMemoSlot(ki),
+                                 {ki, 0, kArenaMemoWrapper, kArenaMemoNoSlot, chain.delta[i]});
                 }
-                char buf[256];
-                int len = smash::safe_snprintf(buf, sizeof(buf),
-                    "[arena-trace] pid=%d ra=%p off=0x%lx stable=%x sc=%d depth=%d arena=%d in=%s\n",
-                    (int)getpid(), (void*)ra, (unsigned long)off, stable_ra, (int)sc,
-                    (int)depth_bucket, (int)base, fn);
-                if (len > 0) (void)!::write(2, buf, (size_t)len);
+                const uintptr_t kf = arenaMemoKey(chain.final_ra, sc, kd);
+                arenaMemoPut(siteMemoSlot(kf), {kf, base, kArenaMemoDirect, 0, 0});
+            } else {
+                const uintptr_t k = arenaMemoKey(ra, sc, kd);
+                arenaMemoPut(arenaMemoSlot(k), {k, base, kArenaMemoDirect, 0, 0});
             }
         }
-#endif  // !SMASH_ABLATION_NO_CALLSITE_ARENA
+#endif
+        if (trace) [[unlikely]] {
+            const uint8_t arena_ra = (route_ra == ra)
+                ? base : arenaFromHash(stableCallsiteHash(ra), depth_bucket, sc);
+            arenaTrace(chain, sc, depth_bucket, kd, base, arena_ra);
+        }
+#endif  // SMASH_ABLATION_NO_CALLSITE_ARENA
         if constexpr (kColdArenaFeedback) {
             // If compressor has flagged this (arena, sc) as cold-biased,
             // route to the cold sub-arena.
@@ -1038,13 +1204,23 @@ class SmashHeap {
     //
     // Takes caller_ra as parameter since this is called from mallocSlow, not
     // directly from the application - we need the address captured at the
-    // malloc() entry point.
-    uint8_t callsiteArenaForLarge(uintptr_t caller_ra) {
+    // malloc() entry point. `sp` is the stack pointer that path measured; it
+    // locates the RA's stack slot when the RA is a malloc wrapper's and is
+    // peeled (no memo here: large allocations are rare enough to resolve
+    // through the shared tables every time).
+    uint8_t callsiteArenaForLarge(uintptr_t caller_ra, uintptr_t sp) {
 #ifdef SMASH_ABLATION_NO_CALLSITE_ARENA
-        (void)caller_ra;
+        (void)caller_ra; (void)sp;
         return 0;
 #else
-        uint32_t stable_ra = stableCallsiteHash(caller_ra);
+        uintptr_t route_ra = caller_ra;
+        if (wraproute::enabled()) {
+            (void)threadStackBase();   // computes g_arena_stack_lo too
+            wraproute::Chain chain;
+            wraproute::resolve(caller_ra, sp, g_arena_stack_lo, g_arena_stack_base, chain);
+            route_ra = chain.final_ra;
+        }
+        uint32_t stable_ra = stableCallsiteHash(route_ra);
 
         // Simple hash of the stable return address
         uintptr_t h = static_cast<uintptr_t>(stable_ra);
@@ -1627,7 +1803,8 @@ public:
         }
         // For large allocations, use the caller's return address for arena routing
         uintptr_t ra_for_arena = caller_ra ? caller_ra : appCallerRA();
-        uint8_t arena = callsiteArenaForLarge(ra_for_arena);
+        uint8_t arena = callsiteArenaForLarge(ra_for_arena,
+            frame ? frame : currentStackPointer());
         void* ptr = large_alloc_.allocate(size, kMinAlignment, arena);
         if (!ptr) {
             char dbg[128];
@@ -1851,7 +2028,7 @@ public:
         }
         if (alignment <= kMinAlignment) return this->malloc(size);
         uintptr_t caller_ra = appCallerRA();
-        uint8_t arena = callsiteArenaForLarge(caller_ra);
+        uint8_t arena = callsiteArenaForLarge(caller_ra, currentStackPointer());
         return large_alloc_.allocate(size, alignment, arena);
     }
 
@@ -1880,7 +2057,7 @@ public:
         // Large blocks: a fresh anonymous mapping is already zero, so skip
         // the memset (which would also fault in every page of the block).
         if (total > kMaxSmallSize && fullMallocPath() && !isEagerZeroMode()) {
-            uint8_t arena = callsiteArenaForLarge(appCallerRA());
+            uint8_t arena = callsiteArenaForLarge(appCallerRA(), currentStackPointer());
             bool zeroed = false;
             void* ptr = large_alloc_.allocate(total, kMinAlignment, arena, &zeroed);
             if (ptr && !zeroed) __builtin_memset(ptr, 0, total);
@@ -2163,6 +2340,7 @@ public:
         vm_region_.lockForFork();
         page_map_.lockForFork();
         image_table_lock_.lock();
+        wraproute::lockForFork();
 #if defined(SMASH_USE_TSD)
         threadStateAtforkPrepare();
 #endif
@@ -2177,6 +2355,7 @@ public:
 #if defined(SMASH_USE_TSD)
         threadStateAtforkParent();
 #endif
+        wraproute::unlockForFork();
         image_table_lock_.unlock();
         page_map_.unlockForFork();
         vm_region_.unlockForFork();

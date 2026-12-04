@@ -14,23 +14,24 @@
 // test runs once per distinct RA (memo miss), never on the fast path. For a
 // wrapper RA we want the return address one frame up -- without frame
 // pointers (Redis 8 / Valkey 9 build with -fno-omit-frame-pointer, but many
-// programs do not) and without unwinding on every malloc. Two facts make that
-// O(1):
-//   1. The stack slot holding the wrapper RA sits at a fixed offset (d_slot)
-//      above the stack pointer smash measures in a given entry path, because
-//      the frames between alloc8's entry and that point are smash's own.
-//   2. The slot holding the wrapper's own return address sits at a fixed
-//      offset (delta) above that slot: the wrapper's frame size at that call
-//      instruction, a property of the wrapper's code.
-// Both are LEARNED once with the platform unwinder (_Unwind_Backtrace, which
-// reads .eh_frame / compact unwind, so frame pointers are not needed) and
-// then applied with two loads per level. The fast path verifies the first
-// load (the word at sp + d_slot must equal the wrapper RA exactly) and keeps
-// every read inside the current thread's stack; it only accepts a recovered
-// RA that the slow path already validated (lies in mapped code) and
-// memoized. Any failure falls back to routing on the wrapper RA, which is
-// the old behaviour. Up to kMaxLevels nested wrappers are
-// peeled (zstrdup -> zmalloc -> malloc).
+// programs do not) and without unwinding on every malloc. Three offsets make
+// that O(1) (see "Slow-path resolution" below):
+//   1. d_slot: the wrapper's SP at its call into malloc (the top of the
+//      frame below it) sits at a fixed offset above the stack pointer smash
+//      measures on a given entry path -- the frames in between are smash's.
+//   2. off: the slot holding the wrapper's own return address sits at a
+//      fixed offset above that SP, and
+//   3. size: the wrapper's frame size at that call -- both properties of the
+//      wrapper's code at that call instruction.
+// They are LEARNED with the platform unwinder (_Unwind_Backtrace, which reads
+// .eh_frame / compact unwind, so frame pointers are not needed) on a memo
+// miss, then applied with one load per level. The wrapper RA's own slot is
+// never needed (on aarch64 the lean entry keeps LR in a register). The fast
+// path keeps every read inside the current thread's stack and only accepts a
+// recovered RA that the slow path (i.e. the unwinder) already produced and
+// memoized for this thread; anything else falls back to the slow path, and
+// a failed resolution routes on the wrapper RA (the old behaviour). Up to
+// kMaxLevels nested wrappers are peeled (zstrdup -> zmalloc -> malloc).
 //
 // No malloc: tables come from BootstrapAlloc, symbol tables are read with
 // open/mmap. Reentrancy: learning is guarded per thread; a malloc reached
@@ -81,9 +82,7 @@
 namespace smash::wraproute {
 
 inline constexpr int kMaxLevels = 3;          // nested wrappers peeled
-inline constexpr uintptr_t kMaxFrameSpan = 1u << 16;  // d_slot / delta bound
 inline constexpr int kUnwindFrames = 64;
-inline constexpr uint32_t kMaxLearnAttempts = 4096;   // global unwind budget
 
 [[gnu::always_inline]] inline uintptr_t stripRA(uintptr_t v) {
 #if defined(SMASH_WRAP_PTRAUTH)
@@ -458,10 +457,10 @@ inline int symbolIsWrapper(uintptr_t ra) {
 }
 
 // ── Per-RA classification table ─────────────────────────────────────────────
-enum : uint8_t { kUnknown = 0, kPlain = 1, kWrapper = 2, kWrapperDelta = 3, kWrapperFail = 4 };
+enum : uint8_t { kUnknown = 0, kPlain = 1, kWrapper = 2 };
 struct RAEntry {          // 16 bytes
     std::atomic<uintptr_t> ra;
-    std::atomic<int32_t> delta;
+    std::atomic<int32_t> reserved;   // keeps the entry at 16 bytes
     std::atomic<uint8_t> state;
 };
 static_assert(sizeof(RAEntry) == 16, "RAEntry should pack into 16 bytes");
@@ -501,7 +500,7 @@ inline RAEntry* raEntry(uintptr_t ra) {
     return nullptr;
 }
 
-// Classify (cached). Returns kPlain / kWrapper / kWrapperDelta / kWrapperFail,
+// Classify (cached). Returns kPlain / kWrapper,
 // or kUnknown when it cannot tell right now (reentrant call, image being
 // scanned by another thread): treat as plain, but do not memoize.
 inline uint8_t classify(uintptr_t ra, RAEntry** out = nullptr) {
@@ -523,7 +522,7 @@ inline uint8_t classify(uintptr_t ra, RAEntry** out = nullptr) {
     return s;
 }
 
-// ── Learning (unwinder) ─────────────────────────────────────────────────────
+// ── Unwinding ───────────────────────────────────────────────────────────────
 struct UFrame { uintptr_t ip, cfa; };
 struct UCollect { UFrame* f; int n; int cap; };
 
@@ -536,10 +535,13 @@ inline _Unwind_Reason_Code collectFrame(struct _Unwind_Context* ctx, void* arg) 
     return _URC_NO_REASON;
 }
 
-constinit inline std::atomic<uint32_t> g_learn_attempts{0};
-constinit inline std::atomic<uint32_t> g_learn_ok{0};
+// Global budget: one unwind per memo miss of a wrapper RA (per thread, size
+// class, depth bucket) or per newly seen site behind one -- thousands in a
+// server's lifetime, a few microseconds each.
+inline constexpr uint32_t kMaxUnwinds = 1u << 20;
+constinit inline std::atomic<uint32_t> g_unwinds{0};
 
-// SMASH_ARENA_TRACE=1 also logs every learning attempt ([wrap-learn]).
+// SMASH_ARENA_TRACE=1 also logs every failed resolution ([wrap-learn]).
 inline bool learnTrace() {
     static const bool v = [] {
         const char* e = std::getenv("SMASH_ARENA_TRACE");
@@ -548,17 +550,14 @@ inline bool learnTrace() {
     return v;
 }
 
-inline void logLearn(const char* what, uintptr_t ra, uintptr_t sp, int32_t result,
-                     const UFrame* f, int n) {
+inline void logLearn(const char* why, uintptr_t ra, uintptr_t sp, const UFrame* f, int n) {
     if (!learnTrace()) return;
     char buf[256];
-    int len = smash::safe_snprintf(buf, sizeof(buf),
-        "[wrap-learn] %s ra=%p sp=%p result=%d frames=%d\n", what, (void*)ra, (void*)sp,
-        (int)result, n);
+    int len = smash::safe_snprintf(buf, sizeof(buf), "[wrap-learn] %s ra=%p sp=%p frames=%d\n",
+                                   why, (void*)ra, (void*)sp, n);
     if (len > 0) (void)!::write(2, buf, (size_t)len);
-    if (result >= 0) return;
     for (int i = 0; i < n && i < 16; ++i) {
-        len = smash::safe_snprintf(buf, sizeof(buf), "[wrap-learn]   #%d ip=%p cfa=%p\n", i,
+        len = smash::safe_snprintf(buf, sizeof(buf), "[wrap-learn]   #%d ip=%p top=%p\n", i,
                                    (void*)f[i].ip, (void*)f[i].cfa);
         if (len > 0) (void)!::write(2, buf, (size_t)len);
     }
@@ -572,7 +571,7 @@ inline void logLearn(const char* what, uintptr_t ra, uintptr_t sp, int32_t resul
 // callee). Detect which from frame 0 -- this function -- whose region must
 // contain the local `c`, and shift bottoms to tops.
 [[gnu::noinline]] inline int collectFrames(UFrame* f, int cap) {
-    if (g_learn_attempts.fetch_add(1, std::memory_order_relaxed) >= kMaxLearnAttempts) return 0;
+    if (g_unwinds.fetch_add(1, std::memory_order_relaxed) >= kMaxUnwinds) return 0;
     UCollect c{f, 0, cap};
     _Unwind_Backtrace(collectFrame, &c);
     int n = c.n;
@@ -583,90 +582,25 @@ inline void logLearn(const char* what, uintptr_t ra, uintptr_t sp, int32_t resul
     return n;
 }
 
-// d_slot candidates: offsets from the measured stack pointer to the slot
-// holding the wrapper RA, one per smash entry path (malloc, calloc, realloc,
-// large path, ...). Path-specific but RA-independent.
-inline constexpr int kMaxSlotCands = 16;
-constinit inline std::atomic<int32_t> g_slot_cands[kMaxSlotCands]{};
-constinit inline std::atomic<int> g_num_slot_cands{0};
-
-inline void addSlotCand(int32_t d) {
-    int n = g_num_slot_cands.load(std::memory_order_acquire);
-    for (int i = 0; i < n; ++i)
-        if (g_slot_cands[i].load(std::memory_order_relaxed) == d) return;
-    if (n >= kMaxSlotCands) return;
-    // Racy append is fine: a duplicate or a lost candidate only costs a relearn.
-    g_slot_cands[n].store(d, std::memory_order_relaxed);
-    g_num_slot_cands.store(n + 1, std::memory_order_release);
-}
-
-// Learn where the wrapper RA `ra` is stored relative to `sp`. Returns the
-// offset, -1 if the unwinder cannot place it (or the budget is spent), or -2
-// if this thread is already inside the unwinder / a symbol scan.
-inline int32_t learnSlot(uintptr_t ra, uintptr_t sp, uintptr_t stack_hi) {
-    BusyGuard busy;
-    if (!busy.ok) return -2;
-    UFrame f[kUnwindFrames];
-    const int n = collectFrames(f, kUnwindFrames);
-    int32_t result = -1;
-    for (int j = 1; j < n; ++j) {
-        if (f[j - 1].cfa <= sp) continue;
-        if (f[j].ip != ra) continue;
-        uintptr_t hi = f[j - 1].cfa;
-        if (hi > stack_hi) hi = stack_hi;
-        for (uintptr_t a = (hi - 8) & ~uintptr_t(7); a >= sp && a + 8 <= hi; a -= 8) {
-            if (stripRA(loadWord(a)) == ra) {
-                const uintptr_t d = a - sp;
-                if (d < 0xFFFF) result = static_cast<int32_t>(d);   // 0xFFFF = kArenaMemoNoSlot
-                break;
-            }
-        }
-        break;
-    }
-    if (result >= 0) g_learn_ok.fetch_add(1, std::memory_order_relaxed);
-    logLearn("slot", ra, sp, result, f, n);
-    return result;
-}
-
-// Learn the offset from the slot holding wrapper RA `x` (at `slot_x`) to the
-// slot holding the return address of the wrapper function `x` points into.
-inline int32_t learnDelta(uintptr_t x, uintptr_t slot_x, uintptr_t stack_hi) {
-    BusyGuard busy;
-    if (!busy.ok) return -1;
-    UFrame f[kUnwindFrames];
-    const int n = collectFrames(f, kUnwindFrames);
-    int32_t result = -1;
-    for (int j = 1; j + 1 < n; ++j) {
-        if (f[j - 1].cfa <= slot_x) continue;   // first frame whose region holds slot_x
-        if (f[j].ip != x) break;
-        const uintptr_t caller = f[j + 1].ip;
-        const uintptr_t lo = f[j - 1].cfa;
-        uintptr_t hi = f[j].cfa;
-        if (hi > stack_hi) hi = stack_hi;
-        if (caller == 0 || hi <= lo + 8) break;
-        // Highest match first: x86-64 keeps the RA at top - 8 (pushed by the
-        // call); arm64 frame records sit at the top of the frame as well.
-        uintptr_t found = 0;
-        for (uintptr_t a = (hi - 8) & ~uintptr_t(7); a >= lo; a -= 8)
-            if (stripRA(loadWord(a)) == caller) { found = a; break; }
-        if (found && found > slot_x && found - slot_x < kMaxFrameSpan)
-            result = static_cast<int32_t>(found - slot_x);
-        break;
-    }
-    if (result > 0) g_learn_ok.fetch_add(1, std::memory_order_relaxed);
-    logLearn("delta", x, slot_x, result, f, n);
-    return result;
-}
-
 // ── Slow-path resolution ────────────────────────────────────────────────────
+// Peeling is expressed relative to ANCHORS, not to the slot of the wrapper RA
+// (which need not be on the stack at all: on aarch64 the lean malloc entry
+// keeps LR in a register, so the entry's SP equals its CFA). anchor_0 is the
+// top of the frame that called into the wrapper chain's malloc (= the
+// wrapper's SP at its call) = sp + d_slot. For wrapper level i:
+//   caller_{i+1} = *(anchor_i + off_i)      (the slot holding its return address)
+//   anchor_{i+1} = anchor_i + size_i        (its frame size at that call)
+// off_i / size_i are properties of the wrapper's code at that call site;
+// d_slot is a property of smash's entry path. All three come from one unwind.
 struct Chain {
     uintptr_t final_ra = 0;
-    int levels = 0;                    // wrappers peeled
-    int32_t d_slot = -1;               // level-0 slot offset (if levels > 0)
-    uintptr_t ra[kMaxLevels + 1] = {};  // ra[0] = input, ra[i] = after i peels
-    int32_t delta[kMaxLevels + 1] = {};  // delta[i] for wrapper ra[i]
-    bool wrapper = false;              // ra[0] classified as a wrapper RA
-    bool stable = true;                // result may be memoized
+    int levels = 0;                       // wrappers peeled
+    uint16_t d_slot = 0;                  // anchor_0 - sp
+    uintptr_t ra[kMaxLevels + 1] = {};    // ra[0] = input, ra[i] = after i peels
+    uint16_t off[kMaxLevels] = {};
+    uint16_t size[kMaxLevels] = {};
+    bool wrapper = false;                 // ra[0] classified as a wrapper RA
+    bool stable = true;                   // result may be memoized
 };
 
 // Resolve `ra` (captured at the alloc8 entry) given the stack pointer `sp`
@@ -675,61 +609,47 @@ inline void resolve(uintptr_t ra, uintptr_t sp, uintptr_t stack_lo, uintptr_t st
                     Chain& c) {
     c.ra[0] = ra;
     c.final_ra = ra;
-    RAEntry* e0 = nullptr;
-    uint8_t s0 = classify(ra, &e0);
+    const uint8_t s0 = classify(ra);
     if (s0 == kUnknown) { c.stable = false; return; }
-    if (s0 == kPlain) return;
+    if (s0 != kWrapper) return;
     c.wrapper = true;
-    if (s0 == kWrapperFail) return;                  // learned: cannot peel
     if (!(stack_lo && sp >= stack_lo && sp < stack_hi)) { c.stable = false; return; }
-    // Locate the level-0 slot: known candidates first, then the unwinder.
-    int32_t d = -1;
-    const int nc = g_num_slot_cands.load(std::memory_order_acquire);
-    for (int i = 0; i < nc; ++i) {
-        int32_t cd = g_slot_cands[i].load(std::memory_order_relaxed);
-        if (cd >= 0 && sp + cd + 8 <= stack_hi && stripRA(loadWord(sp + cd)) == ra) { d = cd; break; }
+    UFrame f[kUnwindFrames];
+    int n;
+    {
+        BusyGuard busy;   // released before classify() below, which needs it
+        if (!busy.ok) { c.stable = false; return; }
+        n = collectFrames(f, kUnwindFrames);
     }
-    if (d < 0) {
-        d = learnSlot(ra, sp, stack_hi);
-        if (d == -2) { c.stable = false; return; }   // reentrant: retry later
-        if (d < 0) return;                            // route on the wrapper RA
-        addSlotCand(d);
+    int j = 1;
+    for (; j < n; ++j)
+        if (f[j - 1].cfa >= sp && f[j].ip == ra) break;
+    if (j >= n || f[j - 1].cfa - sp >= 0xFFFF) {   // 0xFFFF = kArenaMemoNoSlot
+        logLearn("ra-not-in-unwind", ra, sp, f, n);
+        return;                                     // route on the wrapper RA
     }
-    c.d_slot = d;
-    uintptr_t slot = sp + static_cast<uintptr_t>(d);
-    uintptr_t cur = ra;
-    RAEntry* e = e0;
-    uint8_t s = s0;
-    for (int lvl = 0; lvl < kMaxLevels; ++lvl) {
-        if (s == kUnknown) { c.stable = false; break; }
-        if (s == kPlain) break;
-        if (s == kWrapperFail) break;
-        int32_t delta;
-        if (s == kWrapperDelta && e) {
-            delta = e->delta.load(std::memory_order_relaxed);
-        } else {
-            delta = learnDelta(cur, slot, stack_hi);
-            if (e) {
-                if (delta > 0) {
-                    e->delta.store(delta, std::memory_order_relaxed);
-                    e->state.store(kWrapperDelta, std::memory_order_release);
-                } else if (g_learn_attempts.load(std::memory_order_relaxed) < kMaxLearnAttempts) {
-                    e->state.store(kWrapperFail, std::memory_order_release);
-                }
-            }
-            if (delta <= 0) break;
-        }
-        const uintptr_t nslot = slot + static_cast<uintptr_t>(delta);
-        if (nslot + 8 > stack_hi) { c.stable = false; break; }
-        const uintptr_t nra = stripRA(loadWord(nslot));
-        if (!findCodeSlow(nra)) { c.stable = false; break; }
-        c.delta[lvl] = delta;
-        c.ra[lvl + 1] = nra;
+    c.d_slot = static_cast<uint16_t>(f[j - 1].cfa - sp);
+    uintptr_t anchor = f[j - 1].cfa;
+    for (int lvl = 0; lvl < kMaxLevels && j + lvl + 1 < n; ++lvl) {
+        const uintptr_t caller = f[j + lvl + 1].ip;
+        uintptr_t top = f[j + lvl].cfa;
+        if (top > stack_hi) top = stack_hi;
+        if (caller == 0 || top <= anchor + 8 || top - anchor >= 0xFFFF) break;
+        // Highest match first: x86-64 keeps the RA at top - 8 (pushed by the
+        // call); arm64 frame records usually sit at the top of the frame too.
+        uintptr_t slot = 0;
+        for (uintptr_t a = (top - 8) & ~uintptr_t(7); a >= anchor; a -= 8)
+            if (stripRA(loadWord(a)) == caller) { slot = a; break; }
+        if (!slot) { logLearn("caller-slot-not-found", ra, sp, f, n); break; }
+        c.off[lvl] = static_cast<uint16_t>(slot - anchor);
+        c.size[lvl] = static_cast<uint16_t>(top - anchor);
+        c.ra[lvl + 1] = caller;
         c.levels = lvl + 1;
-        c.final_ra = nra;
-        slot = nslot;
-        cur = nra;
-        s = classify(cur, &e);
+        c.final_ra = caller;
+        anchor = top;
+        const uint8_t s = classify(caller);
+        if (s == kUnknown) { c.stable = false; break; }
+        if (s != kWrapper) break;
     }
 }
 

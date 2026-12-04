@@ -120,11 +120,11 @@ extern std::atomic<WaitUnpinFn> g_smash_wait_unpin;
 // callsiteArena(). Shared by the inlined hit path and the out-of-line miss
 // path: a thread_local below, or a ThreadState field on macOS arm64.
 // kind: 0 = empty, kArenaMemoDirect = `base` is the arena, kArenaMemoWrapper =
-// `key`'s RA is a malloc-wrapper RA: peel it (wrapper_routing.h) using
-// d_slot (offset from the measured SP to the slot holding the RA; only
-// meaningful for the RA alloc8 captured) and delta (offset from that slot to
-// the slot holding the wrapper's own return address). 16 bytes either way.
-struct ArenaMemo { uintptr_t key; uint8_t base; uint8_t kind; uint16_t d_slot; int32_t delta; };
+// `key`'s RA is a malloc-wrapper RA: peel it (peelWrapperMemo,
+// wrapper_routing.h) with d_slot (anchor_0 - measured SP; only meaningful
+// for the RA alloc8 captured), off (caller-RA slot - anchor) and size (the
+// wrapper's frame size at that call). 16 bytes either way.
+struct ArenaMemo { uintptr_t key; uint8_t base; uint8_t kind; uint16_t d_slot; uint16_t off; uint16_t size; };
 inline constexpr uint8_t kArenaMemoDirect = 1;
 inline constexpr uint8_t kArenaMemoWrapper = 2;
 inline constexpr uint16_t kArenaMemoNoSlot = 0xFFFF;
@@ -379,36 +379,35 @@ inline uintptr_t arenaMemoKey(uintptr_t ra, uint8_t sc, uint8_t depth) {
 }
 
 // `ra` hit a kArenaMemoWrapper entry `m0`: it is a malloc-wrapper RA whose
-// peeling offsets are memoized. Recover the call site behind it with two
-// stack loads per wrapper level (wrapper_routing.h) and return that site's
-// kArenaMemoDirect entry in the site memo, or nullptr if any check fails:
-// the RA is not where this entry path keeps it, a load would leave the
-// thread's stack (signal / coroutine stack), or the site is not memoized
-// yet. The caller then takes the slow path, which re-resolves and validates
-// every recovered address; a site-memo hit therefore implies the loaded word
-// is a return address the slow path has already validated.
+// peeling offsets are memoized. Recover the call site behind it with one
+// stack load per wrapper level (wrapper_routing.h, "Slow-path resolution")
+// and return that site's kArenaMemoDirect entry in the site memo, or nullptr
+// if a load would leave the thread's stack (signal / coroutine stack) or the
+// recovered word is not a site the slow path (the unwinder) has already
+// produced and memoized for this thread. The caller then takes the slow
+// path, which re-resolves.
 [[gnu::always_inline]]
 inline const ArenaMemo* peelWrapperMemo(uintptr_t ra, uint8_t sc, uintptr_t sp,
                                         const ArenaMemo& m0) {
+    (void)ra;
     const uintptr_t hi = g_arena_stack_base;
     const uintptr_t lo = g_arena_stack_lo;
     if (m0.d_slot == kArenaMemoNoSlot || sp < lo || sp >= hi || !lo) [[unlikely]] return nullptr;
-    uintptr_t slot = sp + m0.d_slot;
-    if (slot + 8 > hi || wraproute::stripRA(wraproute::loadWord(slot)) != ra) [[unlikely]]
-        return nullptr;
+    uintptr_t anchor = sp + m0.d_slot;
     const uint8_t kd = arenaKeyDepth(sp);
-    int32_t delta = m0.delta;
+    uint16_t off = m0.off, size = m0.size;
     for (int lvl = 0; lvl < wraproute::kMaxLevels; ++lvl) {
-        const uintptr_t nslot = slot + static_cast<uintptr_t>(delta);
-        if (nslot + 8 > hi) [[unlikely]] return nullptr;
-        const uintptr_t nra = wraproute::stripRA(wraproute::loadWord(nslot));
+        const uintptr_t slot = anchor + off;
+        if (slot + 8 > hi) [[unlikely]] return nullptr;
+        const uintptr_t nra = wraproute::stripRA(wraproute::loadWord(slot));
         const uintptr_t k = arenaMemoKey(nra, sc, kd);
         const ArenaMemo* m = arenaMemoFind(arenaMemoSet(g_arena_site_memo, k), k);
         if (!m) return nullptr;
         if (m->kind == kArenaMemoDirect) [[likely]] return m;
         if (m->kind != kArenaMemoWrapper) return nullptr;
-        slot = nslot;
-        delta = m->delta;
+        anchor += size;
+        off = m->off;
+        size = m->size;
     }
     return nullptr;
 }
@@ -1114,6 +1113,28 @@ class SmashHeap {
         if (len > 0) (void)!::write(2, buf, (size_t)len);
     }
 
+    // Fill the routing memos from a slow-path resolution: the captured RA's
+    // entry (direct, or wrapper with its peeling offsets), each intermediate
+    // wrapper's and the recovered site's entries in the site memo.
+    static void memoizeChain(const wraproute::Chain& chain, bool peel, uintptr_t ra,
+                             uint8_t sc, uint8_t kd, uint8_t base) {
+        if (peel && chain.levels > 0) {
+            const uintptr_t k0 = arenaMemoKey(ra, sc, kd);
+            arenaMemoPut(arenaMemoSlot(k0), {k0, 0, kArenaMemoWrapper, chain.d_slot,
+                                             chain.off[0], chain.size[0]});
+            for (int i = 1; i < chain.levels; ++i) {
+                const uintptr_t ki = arenaMemoKey(chain.ra[i], sc, kd);
+                arenaMemoPut(siteMemoSlot(ki), {ki, 0, kArenaMemoWrapper, kArenaMemoNoSlot,
+                                                chain.off[i], chain.size[i]});
+            }
+            const uintptr_t kf = arenaMemoKey(chain.final_ra, sc, kd);
+            arenaMemoPut(siteMemoSlot(kf), {kf, base, kArenaMemoDirect, 0, 0, 0});
+        } else {
+            const uintptr_t k = arenaMemoKey(ra, sc, kd);
+            arenaMemoPut(arenaMemoSlot(k), {k, base, kArenaMemoDirect, 0, 0, 0});
+        }
+    }
+
     [[gnu::noinline, gnu::cold]]
     uint8_t callsiteArenaSlow(uint8_t sc, uintptr_t ra, uintptr_t sp) {
         const uint8_t depth_bucket = arenaDepthBucket(sp);
@@ -1164,23 +1185,7 @@ class SmashHeap {
         // determines the arena. The cold-bias check is intentionally NOT
         // memoized (must stay live). Not done under power-of-two-choices,
         // where base depends on live per-arena load.
-        if (chain.stable) {
-            if (peel && chain.levels > 0) {
-                const uintptr_t k0 = arenaMemoKey(ra, sc, kd);
-                arenaMemoPut(arenaMemoSlot(k0), {k0, 0, kArenaMemoWrapper,
-                             static_cast<uint16_t>(chain.d_slot), chain.delta[0]});
-                for (int i = 1; i < chain.levels; ++i) {
-                    const uintptr_t ki = arenaMemoKey(chain.ra[i], sc, kd);
-                    arenaMemoPut(siteMemoSlot(ki),
-                                 {ki, 0, kArenaMemoWrapper, kArenaMemoNoSlot, chain.delta[i]});
-                }
-                const uintptr_t kf = arenaMemoKey(chain.final_ra, sc, kd);
-                arenaMemoPut(siteMemoSlot(kf), {kf, base, kArenaMemoDirect, 0, 0});
-            } else {
-                const uintptr_t k = arenaMemoKey(ra, sc, kd);
-                arenaMemoPut(arenaMemoSlot(k), {k, base, kArenaMemoDirect, 0, 0});
-            }
-        }
+        if (chain.stable) memoizeChain(chain, peel, ra, sc, kd, base);
 #endif
         if (trace) [[unlikely]] {
             const uint8_t arena_ra = (route_ra == ra)
@@ -1213,13 +1218,29 @@ class SmashHeap {
         (void)caller_ra; (void)sp;
         return 0;
 #else
-        uintptr_t route_ra = caller_ra;
-        if (wraproute::enabled()) {
-            (void)threadStackBase();   // computes g_arena_stack_lo too
-            wraproute::Chain chain;
-            wraproute::resolve(caller_ra, sp, g_arena_stack_lo, g_arena_stack_base, chain);
-            route_ra = chain.final_ra;
+        if (!wraproute::enabled()) return largeArenaFor(caller_ra);
+        // Peeling: memoized under the pseudo size class kLargeMemoSc, so a
+        // wrapper RA is unwound once per thread/depth, not per allocation.
+        (void)threadStackBase();   // computes g_arena_stack_lo too
+        const uint8_t kd = arenaKeyDepth(sp);
+        const uintptr_t key = arenaMemoKey(caller_ra, kLargeMemoSc, kd);
+        if (const ArenaMemo* m = arenaMemoFind(arenaMemoSlot(key), key)) {
+            if (m->kind == kArenaMemoDirect) return m->base;
+            if (m->kind == kArenaMemoWrapper)
+                if (const ArenaMemo* site = peelWrapperMemo(caller_ra, kLargeMemoSc, sp, *m))
+                    return site->base;
         }
+        wraproute::Chain chain;
+        wraproute::resolve(caller_ra, sp, g_arena_stack_lo, g_arena_stack_base, chain);
+        const uint8_t base = largeArenaFor(chain.final_ra);
+        if (chain.stable) memoizeChain(chain, true, caller_ra, kLargeMemoSc, kd, base);
+        return base;
+#endif
+    }
+
+    static constexpr uint8_t kLargeMemoSc = 0xFF;   // not a real size class
+
+    uint8_t largeArenaFor(uintptr_t route_ra) {
         uint32_t stable_ra = stableCallsiteHash(route_ra);
 
         // Simple hash of the stable return address
@@ -1233,7 +1254,6 @@ class SmashHeap {
 
         const int mask = getArenaMask();
         return static_cast<uint8_t>(h & mask);
-#endif
     }
 
 public:

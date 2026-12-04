@@ -43,9 +43,10 @@
 //   SMASH_WRAPPER_ROUTING=1   enable (default OFF). Measured on the Mesh-paper
 //                             Redis 8.0.2 / Valkey 9.1.0 MALLOC=libc
 //                             fragmentation workload: routing purity rises
-//                             (call sites per slab 9.3 -> 1.2) but final
-//                             cgroup memory is ~2% HIGHER (+0.8 / +1.0 MiB,
-//                             p < 0.001, 25 trials each), so it stays opt-in.
+//                             (call sites per slab ~10 -> 1.3 for redis) but
+//                             final cgroup memory does not drop: +0.3 MiB
+//                             (+0.6% redis, n.s.; +0.7% valkey, p=1e-4; 25
+//                             trials each vs master), so it stays opt-in.
 //                             0 = off.
 //   SMASH_WRAPPER_SYMS=a,b*   extra wrapper names (trailing * = prefix);
 //                             a leading '=' replaces the built-in list

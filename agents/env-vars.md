@@ -63,7 +63,7 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 | `SMASH_AGE_ORDER` | placement | Placement policy (3 = TAP default, 0 off; 1/2/4 experimental). |
 | `SMASH_EMPTY_RESIDENT_MB` | reclaim | Resident empty-span budget (RAM/32, 64 MB–1 GB; profile-covered). |
 | `SMASH_NUM_ARENAS` | layout | Call-site arena count (power of 2). |
-| `SMASH_WRAPPER_ROUTING` | layout | `1`: peel malloc wrappers for call-site routing (default off: +~2% memory on Redis/Valkey frag, PR wrapper-routing). See CLAUDE.md, Architecture. |
+| `SMASH_WRAPPER_ROUTING` | layout | `1`: peel malloc wrappers for call-site routing (default off: no memory win on Redis/Valkey frag, +0.6-0.7%; PR #152). See CLAUDE.md, Architecture. |
 | `SMASH_WRAPPER_SYMS` | layout | Extra wrapper names, comma-separated, `*` = prefix; leading `=` replaces the built-in list. |
 | `SMASH_VM_GIB` | layout | Size of the virtual reservation (default 16 GiB). |
 | `SMASH_UFFD` | tracking | `0` off, `1` on and report why it is unavailable (default auto). |

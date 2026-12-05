@@ -58,6 +58,18 @@ static void smash_resolve_system_alloc() {
     smash::g_system_alloc.resolve();
 }
 
+#if defined(SMASH_USE_TSD)
+// Compressor threads mark themselves in their ThreadState (isCompressorThread()
+// in smash_heap.h); no thread_local on the malloc path. Installed before the
+// compressor starts (constructor 201).
+__attribute__((constructor(55)))
+static void smash_install_compressor_mark() {
+    smash::g_mark_compressor_thread_hook = [] {
+        smash::threadState()->compressor_thread = true;
+    };
+}
+#endif
+
 // SMASH_BANNER=1: print a one-line banner at library-load time so it's
 // visible whether DYLD_INSERT_LIBRARIES / LD_PRELOAD actually loaded
 // libsmash. Especially useful for multi-process apps like Firefox where
@@ -1913,3 +1925,6 @@ static void smash_shutdown_compressor() {
     auto* heap = SmashRedirect::getHeap();
     if (heap) heap->shutdownCompressor();
 }
+
+// Firefox replace-malloc hook (replace_init): serve mozjemalloc's callers.
+#include "integrations/moz_replace_malloc.inc"

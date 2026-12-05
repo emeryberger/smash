@@ -63,6 +63,8 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 | `SMASH_AGE_ORDER` | placement | Placement policy (3 = TAP default, 0 off; 1/2/4 experimental). |
 | `SMASH_EMPTY_RESIDENT_MB` | reclaim | Resident empty-span budget (RAM/32, 64 MB–1 GB; profile-covered). |
 | `SMASH_NUM_ARENAS` | layout | Call-site arena count (power of 2). |
+| `SMASH_WRAPPER_ROUTING` | layout | `1`: peel malloc wrappers for call-site routing (default off: no memory win on Redis/Valkey frag, +0.6-0.7%; PR #152). See CLAUDE.md, Architecture. |
+| `SMASH_WRAPPER_SYMS` | layout | Extra wrapper names, comma-separated, `*` = prefix; leading `=` replaces the built-in list. |
 | `SMASH_VM_GIB` | layout | Size of the virtual reservation (default 16 GiB). |
 | `SMASH_UFFD` | tracking | `0` off, `1` on and report why it is unavailable (default auto). |
 | `SMASH_READ_CHECK_TICKS` | tracking | Read-check window without uffd/idled (1–60, default 1). |
@@ -100,7 +102,7 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 |---|---|
 | `SMASH_ADAPTIVE_COLD`, `SMASH_ADAPTIVE_COLD_REF_MB` | Scale the cold floor down as residency grows past a reference size (experiment). |
 | `SMASH_AGE_DENSE_PCT`, `SMASH_AGE_SPARSE_PCT` | Parameters of the experimental `SMASH_AGE_ORDER` 4 / TAP sparse threshold. |
-| `SMASH_ARENA_TRACE` | Trace call-site arena routing. |
+| `SMASH_ARENA_TRACE`, `SMASH_ARENA_TRACE_MAX` | Trace call-site arena routing: one line per distinct (recovered site, size class, depth), up to `_MAX` lines (default 4096), with the routing arena (`arena=`) and the arena routing on the captured RA alone would pick (`arena_ra=`); also logs wrapper learning (`[wrap-learn]`). |
 | `SMASH_COMMIT_CHUNK_KIB` | Arena commit chunk size sweep (0 = exact). |
 | `SMASH_COUNT_FREE`, `SMASH_TRACE_FOREIGN_FREE` | Count/trace frees (disables the inlined free fast path). |
 | `SMASH_CPU_ARENA` | Route arenas by CPU instead of call site (opt-in experiment; tests pin 0). |

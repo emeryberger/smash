@@ -56,6 +56,8 @@ Pick at most one; otherwise smash runs in full mode (it is the program's `malloc
 | `SMASH_AGE_ORDER=N` | 3 | Placement policy. `3` is temperature-aware placement (TAP): never fill a free slot on a cold page. `0` turns placement policy off. `1`, `2` and `4` are experimental alternatives. |
 | `SMASH_EMPTY_RESIDENT_MB=N` | RAM/32 (64 MB–1 GB) | How much memory in fully empty spans to keep resident for reuse before returning it to the kernel. |
 | `SMASH_NUM_ARENAS=N` | from CPU count | Number of call-site arenas (a power of 2). |
+| `SMASH_WRAPPER_ROUTING=1` | off | Opt in to malloc-wrapper peeling: when the call site that called malloc is inside a known allocation wrapper (`zmalloc`, `g_malloc`, `PyMem_*`, `xmalloc`, `strdup`, ...), smash routes the allocation by the wrapper's caller instead, so programs that allocate only through wrappers still get per-call-site arenas. Inert in programs without such wrappers. Off by default: on the Redis/Valkey (`MALLOC=libc`) fragmentation benchmark it raised routing purity but did not lower memory (+0.6-0.7%). |
+| `SMASH_WRAPPER_SYMS=a,b*,...` | built-in list | More wrapper function names (a trailing `*` matches a prefix; compiler clone suffixes such as `.constprop.0` are ignored). A leading `=` replaces the built-in list. |
 
 `smash-idled`, built on Linux alongside the library, is a small root helper that gives smash processes exact read tracking from the kernel's idle-page bitmap. smash connects to it automatically. Run it as `sudo build/smash-idled`; it serves only the process that launched it (or the shell behind `sudo`) and that process's descendants. See [`tools/smash_idled.cpp`](../tools/smash_idled.cpp) for its options and safety rules.
 

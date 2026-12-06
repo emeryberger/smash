@@ -415,6 +415,39 @@ endfunction()
 add_mode_compression_test(test_malloc_compression 0)      # full mode
 add_mode_compression_test(test_large_only_compression 1)  # large-only mode
 
+# Firefox replace-malloc hook (src/integrations/moz_replace_malloc.inc).
+# moz_replace_host mimics mozjemalloc: the executable defines malloc & co.
+# (so it wins over LD_PRELOAD, as Firefox's does on Linux), routes them through
+# a table backed by its own tagged allocator, and calls the weak replace_init
+# at first use. Asserts smash takes the table, every host pointer returns to
+# the host (and no smash pointer reaches it), large-only keeps small sizes on
+# the host, and realloc across the threshold keeps data. Linux only: macOS
+# resolves the weak import differently and has no Firefox-like host to mimic
+# without libmozglue.
+if(NOT APPLE)
+  add_executable(moz_replace_host moz_replace_host.cpp)
+  set_target_properties(moz_replace_host PROPERTIES CXX_STANDARD 20)
+  target_compile_options(moz_replace_host PRIVATE -fno-builtin)
+  # Export malloc & co. from the executable, as firefox-bin does, so every
+  # library (and dlsym(RTLD_DEFAULT)) binds to the host's, ahead of LD_PRELOAD.
+  # (LTO would internalize the malloc definitions despite --export-dynamic.)
+  set_target_properties(moz_replace_host PROPERTIES ENABLE_EXPORTS ON
+                        INTERPROCEDURAL_OPTIMIZATION OFF)
+  target_compile_options(moz_replace_host PRIVATE -fno-lto)
+  target_link_options(moz_replace_host PRIVATE -fno-lto)
+  foreach(_mr_case full large_only declined)
+    set(_mr_env "LD_PRELOAD=$<TARGET_FILE:smash>")
+    if(_mr_case STREQUAL "large_only")
+      list(APPEND _mr_env "SMASH_LARGE_ONLY=1")
+    elseif(_mr_case STREQUAL "declined")
+      list(APPEND _mr_env "SMASH_MOZ_REPLACE=0")
+    endif()
+    add_test(NAME test_moz_replace_${_mr_case}
+             COMMAND ${CMAKE_COMMAND} -E env ${_mr_env} $<TARGET_FILE:moz_replace_host>)
+    set_tests_properties(test_moz_replace_${_mr_case} PROPERTIES TIMEOUT 60)
+  endforeach()
+endif()
+
 # malloc_size() on pointers smash never returned (stack, read-only and
 # PROT_NONE mmaps, addresses at or above 2^48, a CoreFoundation tagged
 # pointer) must return 0, never fault. Guards PageMap::get()'s L1 bound: an
@@ -552,6 +585,31 @@ if(NOT APPLE)
       COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${lo}"
         "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:seccomp_trap_test>)
     set_tests_properties(${_st_name} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endforeach()
+endif()
+
+# No socket() / mremap once the app may have sandboxed itself: the smash-idled probe
+# ran lazily in the first compressor tick, after a fork-server child (Firefox
+# Nightly's utility process) had installed a seccomp filter that kills on
+# socket(). Installs socket -> SECCOMP_RET_KILL_PROCESS in a fork child (fork)
+# and at the top of main (main), then lets the compressor run. Linux only.
+if(NOT APPLE)
+  add_executable(seccomp_socket_test seccomp_socket_test.cpp)
+  set_target_properties(seccomp_socket_test PROPERTIES CXX_STANDARD 20)
+  target_link_libraries(seccomp_socket_test PRIVATE ${CMAKE_DL_LIBS})
+  foreach(_ss_case fork main restore)
+    foreach(lo 0 1)
+      set(_ss_name test_seccomp_socket_${_ss_case})
+      if(lo)
+        set(_ss_name ${_ss_name}_large_only)
+      endif()
+      # restore: the classic (non-uffd) restore path is the one that opens
+      # /proc/self/mem.
+      add_test(NAME ${_ss_name}
+        COMMAND ${CMAKE_COMMAND} -E env "LD_PRELOAD=$<TARGET_FILE:smash>" "SMASH_LARGE_ONLY=${lo}" "SMASH_UFFD=0"
+          "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1" $<TARGET_FILE:seccomp_socket_test> ${_ss_case})
+      set_tests_properties(${_ss_name} PROPERTIES TIMEOUT 60)
+    endforeach()
   endforeach()
 endif()
 
@@ -1307,6 +1365,43 @@ foreach(_ro_lo 0 1)
     smash_restore_order_test(test_restore_order_resident_nosoftdirty${_ro_sfx} resident
       "SMASH_LARGE_ONLY=${_ro_lo}" "SMASH_UFFD=0" "SMASH_SOFTDIRTY=0" "SMASH_TEST_FAIL_RESIDENT_MPROTECT=40")
   endif()
+endforeach()
+
+# Kernel writes after an irreversible step (src/wait_pin.h KernelGuard): a
+# mach_msg receive (its buffer, and libsyscall's malloc'd aux buffer for
+# MACH_RCV_VOUCHER), kevent64's event list and MACH_RCV_MSG buffer, and
+# recvmsg's msg_control. Each case parks the buffer until smash has made it
+# unwritable, then checks the message / event / descriptor was not lost
+# (Firefox full mode: CF run-loop trap, IPC I/O thread hang, lost IPC fds).
+# Under libsmash_testhooks for smash_test_page_state. Heap cases use >= 1 MiB
+# buffers, so they run in both modes; mach_rcv_aux's buffer is a 128-byte
+# malloc, smash memory only in full mode.
+add_executable(kernel_write_pin_test kernel_write_pin_test.cpp)
+set_target_properties(kernel_write_pin_test PROPERTIES CXX_STANDARD 20)
+target_link_libraries(kernel_write_pin_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+if(APPLE)
+  set(_kw_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash_testhooks>" "MallocNanoZone=0")
+  set(_kw_cases mach_rcv_aux mach_rcv_heap kevent_list kevent_machrcv send_multipage recv_multipage
+    recvmsg_data_fd recvmsg_control)
+else()
+  set(_kw_pre "LD_PRELOAD=$<TARGET_FILE:smash_testhooks>")
+  set(_kw_cases recvmsg_data_fd recvmsg_control)
+endif()
+foreach(_kw_case ${_kw_cases})
+  foreach(_kw_lo 0 1)
+    if(_kw_lo AND _kw_case STREQUAL "mach_rcv_aux")
+      continue()
+    endif()
+    set(_kw_name test_kernel_write_${_kw_case})
+    if(_kw_lo)
+      set(_kw_name ${_kw_name}_large_only)
+    endif()
+    add_test(NAME ${_kw_name}
+      COMMAND ${CMAKE_COMMAND} -E env ${_kw_pre} "SMASH_LARGE_ONLY=${_kw_lo}" "SMASH_DEFER_PHASES_MS=0"
+        "SMASH_COLD_TIMEOUT_SEC=1" "SMASH_DEFER_MADVISE_TICKS=5"
+        $<TARGET_FILE:kernel_write_pin_test> ${_kw_case})
+    set_tests_properties(${_kw_name} PROPERTIES TIMEOUT 120)
+  endforeach()
 endforeach()
 
 # fork() vs an in-flight restore: a parent thread that restored a page but

@@ -1557,9 +1557,15 @@ SMASH_VISIBLE int getc(FILE* stream) {
     return fgetc(stream);
 }
 
-SMASH_VISIBLE int getchar(void) { return fgetc(stdin); }
+// glibc's <bits/stdio.h> defines getchar, fgetc_unlocked, getc_unlocked,
+// getchar_unlocked and getline as `extern inline` when optimizing, and clang
+// rejects redefining those in C++. These wrappers therefore get other C++
+// names and the libc symbol name through an asm label.
+SMASH_VISIBLE int smash_getchar(void) __asm__("getchar");
+SMASH_VISIBLE int smash_getchar(void) { return fgetc(stdin); }
 
-SMASH_VISIBLE int fgetc_unlocked(FILE* stream) {
+SMASH_VISIBLE int smash_fgetc_unlocked(FILE* stream) __asm__("fgetc_unlocked");
+SMASH_VISIBLE int smash_fgetc_unlocked(FILE* stream) {
     using fn_t = int(*)(FILE*);
     SMASH_LAZY_RESOLVE(fn_t, fgetc_unlocked);
     if (!real_fgetc_unlocked) return EOF;
@@ -1567,9 +1573,11 @@ SMASH_VISIBLE int fgetc_unlocked(FILE* stream) {
     return real_fgetc_unlocked(stream);
 }
 
-SMASH_VISIBLE int getc_unlocked(FILE* stream) { return fgetc_unlocked(stream); }
+SMASH_VISIBLE int smash_getc_unlocked(FILE* stream) __asm__("getc_unlocked");
+SMASH_VISIBLE int smash_getc_unlocked(FILE* stream) { return smash_fgetc_unlocked(stream); }
 
-SMASH_VISIBLE int getchar_unlocked(void) { return fgetc_unlocked(stdin); }
+SMASH_VISIBLE int smash_getchar_unlocked(void) __asm__("getchar_unlocked");
+SMASH_VISIBLE int smash_getchar_unlocked(void) { return smash_fgetc_unlocked(stdin); }
 
 // The slow paths that glibc's inline getc_unlocked / getchar_unlocked
 // macros call into once the buffer is empty.
@@ -1603,7 +1611,8 @@ SMASH_VISIBLE ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* strea
     return __getdelim(lineptr, n, delim, stream);
 }
 
-SMASH_VISIBLE ssize_t getline(char** lineptr, size_t* n, FILE* stream) {
+SMASH_VISIBLE ssize_t smash_getline(char** lineptr, size_t* n, FILE* stream) __asm__("getline");
+SMASH_VISIBLE ssize_t smash_getline(char** lineptr, size_t* n, FILE* stream) {
     return __getdelim(lineptr, n, '\n', stream);
 }
 

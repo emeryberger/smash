@@ -63,8 +63,6 @@ REQUIRED = [
      r"test_stdio_blocked_read.*", "linux", 6),
     ("stdio (fscanf, fprintf, fputs, setvbuf buffers) blocked in the kernel while the buffer goes cold",
      r"test_stdio_blocked_read(_large_only)?(_nouffd)?", "linux", 4),
-    ("stdio (fgets, fscanf, fputs, fprintf) blocked while libc's stream buffer goes cold",
-     r"test_stdio_blocked_read_mac.*", "macos", 2),
     ("#153 fork lock token", r"test_page_lock_fork", "all", 1),
     ("#154 thrash classify", r"test_thrash_classify(_large_only)?", "all", 2),
     ("#143 compressor exit hang", r"test_compressor_shutdown_.*", "all", 2),

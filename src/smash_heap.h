@@ -664,9 +664,11 @@ void initRtldRange();  // smash_heap.cpp, at the system-allocator constructor
 // needs no symbol table (__fopen_internal is a hidden symbol) and does not
 // depend on the glibc version (2.28 through 2.40 allocate the same way).
 // popen's FILE is matched by popen's code range (it cannot be probed without
-// spawning a shell). macOS: the buffer is malloc'd by __smakebuf and FILEs
-// beyond libc's static ones by moreglue (__sfp); the probe finds both the
-// same way. A buffer the APPLICATION gives setvbuf / setbuf /
+// spawning a shell). Linux only: on macOS 26 libc's __smakebuf reaches
+// malloc through libmalloc's shared _malloc_type_malloc_outlined shim, so the
+// immediate caller names no stdio call site (matching it would move every
+// typed allocation to the system allocator), and libc's internal read()
+// / write() are not interposable either; macOS stream buffers stay uncovered. A buffer the APPLICATION gives setvbuf / setbuf /
 // setbuffer is pinned by those wrappers instead (linux_syscall_wrappers.cpp).
 // tests/stdio_blocked_read_test.cpp; SMASH_STDIO_SYSTEM_ALLOC=0 turns it off.
 struct StdioAllocSites {

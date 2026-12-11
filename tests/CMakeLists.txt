@@ -371,7 +371,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # SMASH_SYSGUARD=0 (no pins: a setvbuf buffer is not held) must fail.
   add_executable(stdio_blocked_read_test stdio_blocked_read_test.cpp)
   set_target_properties(stdio_blocked_read_test PROPERTIES CXX_STANDARD 20)
-  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads)
+  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   foreach(_lo 0 1)
     foreach(_uffd 1 0)
       set(_name test_stdio_blocked_read)
@@ -1561,25 +1561,6 @@ foreach(_kw_case ${_kw_cases})
     set_tests_properties(${_kw_name} PROPERTIES TIMEOUT 120)
   endforeach()
 endforeach()
-
-# macOS: the same blocked stdio calls on libc's own stream buffers (malloc'd by
-# __smakebuf, served from the system allocator like glibc's). setvbuf and
-# caller-buffer pins are Linux only. SMASH_STDIO_SYSTEM_ALLOC=0 must fail.
-if(APPLE)
-  add_executable(stdio_blocked_read_test stdio_blocked_read_test.cpp)
-  set_target_properties(stdio_blocked_read_test PROPERTIES CXX_STANDARD 20)
-  target_link_libraries(stdio_blocked_read_test PRIVATE Threads::Threads)
-  add_test(NAME test_stdio_blocked_read_mac
-    COMMAND ${CMAKE_COMMAND} -E env "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0"
-      "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
-      $<TARGET_FILE:stdio_blocked_read_test> fgets,fgets_first,fscanf,fputs_full,fprintf_full)
-  set_tests_properties(test_stdio_blocked_read_mac PROPERTIES TIMEOUT 300)
-  add_test(NAME test_stdio_blocked_read_mac_nosystem_fails
-    COMMAND ${CMAKE_COMMAND} -E env "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0"
-      "SMASH_STDIO_SYSTEM_ALLOC=0" "SMASH_DEFER_PHASES_MS=0" "SMASH_COLD_TIMEOUT_SEC=1"
-      $<TARGET_FILE:stdio_blocked_read_test> fscanf)
-  set_tests_properties(test_stdio_blocked_read_mac_nosystem_fails PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
-endif()
 
 # fork() vs an in-flight restore: a parent thread that restored a page but
 # had not yet published ACTIVE when fork() ran left the child an accessible

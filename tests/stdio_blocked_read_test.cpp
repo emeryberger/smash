@@ -45,12 +45,12 @@
 //   setvbuf_release  a setvbuf buffer is pinned only while its stream uses
 //                it: after fclose it must be reclaimable again
 //
-// Usage: stdio_blocked_read_test [case,...] (default: all). Linux; on macOS
-// the cases that use libc's own buffers (fgets, fgets_first, fscanf,
-// fputs_full, fprintf_full). Run
+// Usage: stdio_blocked_read_test [case,...] (default: all). Linux only (it
+// builds on macOS, where smash does not cover libc's stream buffers). Run
 // under LD_PRELOAD with SMASH_COLD_TIMEOUT_SEC=1 SMASH_DEFER_PHASES_MS=0.
 #include <atomic>
 #include <cerrno>
+#include <dlfcn.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -405,6 +405,23 @@ int runReleaseCase(const char* name) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // smash's startup probe must have found glibc's stream allocation sites
+    // (unless the test turns that off): say so, rather than report the EFAULT
+    // that follows.
+    using SitesFn = int (*)();
+    const char* off = getenv("SMASH_STDIO_SYSTEM_ALLOC");
+    if (auto sites = reinterpret_cast<SitesFn>(dlsym(RTLD_DEFAULT, "smash_stdio_alloc_sites"));
+        sites && !(off && off[0] == '0')) {
+        const int n = sites();
+        fprintf(stderr, "stdio_blocked_read_test: smash found %d stdio allocation site(s)\n", n);
+#if defined(__linux__)
+        if (n < 2) {
+            fprintf(stderr, "FAIL: smash's stdio probe found %d allocation site(s) (want the FILE and "
+                            "its buffer): stream buffers stay in smash's heap\n", n);
+            return 1;
+        }
+#endif
+    }
     const char* all = "fgets,fgets_first,fgets_big,fread_direct,getline,fgetc,fscanf,"
                       "fputs_full,fprintf_full,fputs_direct,setvbuf_release";
     std::string list = argc > 1 ? argv[1] : all;

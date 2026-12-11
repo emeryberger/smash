@@ -82,6 +82,7 @@
     smash_migrate_map;
     # Kill switch + safety status (include/smash/smash.h).
     smash_disable;
+    smash_stdio_alloc_sites;
     smash_enable;
     smash_safety_status;
     # Hints + statistics (include/smash/smash.h).

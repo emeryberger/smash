@@ -45,9 +45,15 @@
 //   setvbuf_release  a setvbuf buffer is pinned only while its stream uses
 //                it: after fclose it must be reclaimable again
 //
-// Usage: stdio_blocked_read_test [case,...] (default: all). Linux only (it
-// builds on macOS, where smash does not cover libc's stream buffers). Run
-// under LD_PRELOAD with SMASH_COLD_TIMEOUT_SEC=1 SMASH_DEFER_PHASES_MS=0.
+// macOS (issue #186): libsystem_c's stdio moves the data with
+// read$NOCANCEL / write$NOCANCEL (__sread / __swrite), which smash's
+// syscall guard interposes and pins for the whole call. All cases but
+// fputs_direct (a macOS pipe cannot be shrunk to 4 KiB, so the write does not
+// block) run there; setvbuf and caller buffers are covered by the same pins.
+//
+// Usage: stdio_blocked_read_test [case,...] (default: all). Run under
+// LD_PRELOAD / DYLD_INSERT_LIBRARIES with SMASH_COLD_TIMEOUT_SEC=1
+// SMASH_DEFER_PHASES_MS=0.
 #include <atomic>
 #include <cerrno>
 #include <dlfcn.h>
@@ -108,6 +114,7 @@ struct Reader {
     Op op = Op::Fgets;
     char* dst = nullptr;   // fread destination (kBig bytes)
     std::atomic<int> started{0};
+    std::atomic<int> finished{0};
     bool ok = false;
     int err = 0;
     std::string got;
@@ -155,6 +162,7 @@ void* readerMain(void* arg) {
     }
     }
     r->err = errno;
+    r->finished.store(1);
     return nullptr;
 }
 
@@ -217,11 +225,20 @@ int runCase(const char* name) {
     if (r.op == Op::Fread) {
         std::string payload(kBig, 'z');
         std::memcpy(&payload[0], kMsg, sizeof kMsg - 1);
+        // Non-blocking: a reader that failed stops reading, and a blocking
+        // write of the rest would then never return.
+        fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
         size_t off = 0;
-        while (off < payload.size()) {
+        while (off < payload.size() && !r.finished.load()) {
             ssize_t w = write(p[1], payload.data() + off, payload.size() - off);
-            if (w <= 0) { perror("write"); return 1; }
-            off += static_cast<size_t>(w);
+            if (w > 0) {
+                off += static_cast<size_t>(w);
+            } else if (w < 0 && errno == EAGAIN) {
+                usleep(1000);
+            } else {
+                perror("write");
+                return 1;
+            }
         }
     } else if (write(p[1], kMsg, sizeof kMsg - 1) != static_cast<ssize_t>(sizeof kMsg - 1)) {
         perror("write");

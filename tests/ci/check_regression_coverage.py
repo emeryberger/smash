@@ -90,6 +90,11 @@ REQUIRED = [
     ("#138/#132 fork stress", r"test_fork_stress(_large_only)?", "linux", 2),
     ("CompressStore first-fit free-list walk under recompression churn (45% of Unbound's CPU)",
      r"test_store_freelist", "all", 1),
+    ("SMASH_KEEP_BLOB: a kept blob is reused only if it decodes to the new snapshot "
+     "(app/kernel/fork writes after a read refault never restore stale data)",
+     r"test_keep_blob_.*", "linux", 16),
+    ("SMASH_KEEP_BLOB (macOS: no process_vm_writev/madvise variants, same scenarios)",
+     r"test_keep_blob_.*", "macos", 16),
 ]
 
 # A test output line that means "this case did not exercise its subject".

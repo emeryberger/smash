@@ -78,6 +78,12 @@ struct Counters {
     std::atomic<uint64_t> pf_touched{0};         // prefetched pages seen accessed afterwards
     std::atomic<uint64_t> pf_wasted{0};          // prefetched pages recompressed, never seen accessed
     std::atomic<uint64_t> pf_speculative{0};     // adaptive: non-stream faults given the fixed window
+    // SMASH_KEEP_BLOB (compressor_thread.h, "Kept blobs").
+    std::atomic<uint64_t> kb_kept{0};            // blobs kept at a read refault / prefetch
+    std::atomic<uint64_t> kb_reused{0};          // recompressions served by a kept blob (no codec)
+    std::atomic<uint64_t> kb_mismatch{0};        // kept blob did not match the snapshot: released
+    std::atomic<uint64_t> kb_written{0};         // released early: write tracking saw a write
+    std::atomic<uint64_t> kb_capped{0};          // not kept: kept-blob budget full
     std::atomic<uint64_t> thread_cpu_ns[kMaxCpuSlots]{};
     std::atomic<uint64_t> rss_peak_kb{0};        // highest tick sample
     std::atomic<uint64_t> rss_drop_kb{0};        // sample at the deepest drop

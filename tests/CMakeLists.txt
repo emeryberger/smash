@@ -661,6 +661,46 @@ foreach(_tc_mode 0 1)
   set_tests_properties(${_tc_name} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# SMASH_KEEP_BLOB: a blob kept at a read refault is reused only if it decodes
+# to the new snapshot. Scenarios: saving (reused, data intact), write,
+# kernel (read()/process_vm_writev/madvise), fork. Full and large-only, with
+# deferred reclaim (default) and without it (_nondeferred: the snapshot goes
+# straight to PROT_NONE, so the reuse check is the only thing between a stale
+# kept blob and the application; with the check removed these variants fail
+# with stale data, the deferred ones are rescued by Phase B's frame check).
+add_executable(keep_blob_test keep_blob_test.cpp)
+set_target_properties(keep_blob_test PROPERTIES CXX_STANDARD 20)
+foreach(_kb_scen saving write kernel fork)
+  foreach(_kb_rec deferred nondeferred)
+    foreach(_kb_mode 0 1)
+      set(_kb_name test_keep_blob_${_kb_scen})
+      set(_kb_env "SMASH_DEFER_MADVISE_TICKS=1")
+      if(_kb_rec STREQUAL "nondeferred")
+        set(_kb_name ${_kb_name}_nondeferred)
+        list(APPEND _kb_env "SMASH_DEFERRED_RECLAIM=0")
+      endif()
+      if(_kb_mode)
+        set(_kb_name ${_kb_name}_large_only)
+      endif()
+      if(APPLE)
+        set(_kb_pre "DYLD_INSERT_LIBRARIES=$<TARGET_FILE:smash>" "MallocNanoZone=0")
+      else()
+        set(_kb_pre "LD_PRELOAD=$<TARGET_FILE:smash>")
+      endif()
+      add_test(NAME ${_kb_name}
+        COMMAND ${CMAKE_COMMAND} -E env ${_kb_pre} ${_kb_env}
+          "SMASH_LARGE_ONLY=${_kb_mode}"
+          "SMASH_KEEP_BLOB=1"
+          "SMASH_DEFER_PHASES_MS=0"
+          "SMASH_COLD_TIMEOUT_SEC=1"
+          "SMASH_PREFETCH=off"
+          "SMASH_STATS_SIGNAL=1"
+          $<TARGET_FILE:keep_blob_test> ${_kb_scen})
+      set_tests_properties(${_kb_name} PROPERTIES TIMEOUT 180)
+    endforeach()
+  endforeach()
+endforeach()
+
 # A compressed page accessed through a top-byte-tagged pointer (arm64 TBI)
 # must fault back in. macOS reports the tagged address in si_addr; the fault
 # handler must strip the tag before its arena check (Firefox Nightly: libobjc

@@ -804,3 +804,24 @@ Regression test: `tests/guard_settle_retry_test.cpp`, `test_guard_settle_retry_{
 | `window` (full, large-only, classic) | FAIL: private frame 1 | PASS: 0 |
 | `own_buffer` (the caller's own PROT_READ page, settle failing; `read` from `/dev/zero` into it) | PASS | PASS (no EFAULT) |
 | `window_write_touch` (`SMASH_SYSGUARD_RESETTLE=0`, the old write; must find the frame) | n/a | PASS (frame 1) |
+
+## Keeping the blob after a read refault (SmashKeepBlob, SMASH_KEEP_BLOB)
+
+A read refault (or a prefetch restore) moves the page's blob to a side slot `kept_[i]` instead of releasing it; the page becomes ACTIVE as before and no restore path ever reads `kept_[i]`. When the page goes cold again `compressPage` takes its usual snapshot and installs the kept blob instead of running the codec iff it decodes to exactly that snapshot (hash filter, then decompress + full-page compare). Correctness therefore does not rest on write tracking: a change smash sees no fault for only turns the kept blob into a mismatch.
+
+`SmashKeepBlob.tla`: one page per process (parent + a fork child that starts as a copy), contents in `Vals`, the codec the identity. Writers: tracked application writes and untracked ones (read()/recv into the page, process_vm_writev, /proc/pid/mem, ptrace, MADV_DONTNEED), both allowed while the page is COMPRESSING in deferred mode; span retirement; read / write refaults; prefetch; compressPage as snapshot + finish (non-deferred: install and reclaim; deferred: Phase B drops the frame only if it matches the blob) or abort. Invariant `NoStaleRestore`: a COMPRESSED page's blob is the page's latest contents and an accessible page holds them.
+
+| cfg | reuse rule | reclaim | result |
+|---|---|---|---|
+| `_verify_direct_fixed` | kept = snapshot | non-deferred | no error (34,450 distinct states, depth 13, `MaxSteps = 12`) |
+| `_verify_deferred_fixed` | kept = snapshot | deferred | no error (67,082 distinct states) |
+| `_dirty_direct_buggy` | no tracked write since the refault | non-deferred | `NoStaleRestore` violated (7 states): compress, read refault (kept), kernel write, compress reusing the kept blob: COMPRESSED with a stale blob |
+
+The same buggy rule under deferred reclaim is rescued by Phase B's frame comparison (the model passes); the reuse check is what makes the non-deferred path safe.
+
+`SmashKeepBlob.lean`, unbounded (any values, any number of steps, fork):
+- `reachable_safe`: with the verify rule, in every reachable state of parent and child, deferred or not, `Inv` holds (the TLA+ invariant plus "a non-deferred snapshot equals the latest contents").
+- `dirty_stale_restore`: with the dirty rule, non-deferred, the 6-step trace above reaches a COMPRESSED page whose blob is stale.
+- Axioms: none (`#print axioms` reports "does not depend on any axioms"). Checked with `~/.elan/bin/lean`, Lean 4.37.
+
+Regression tests: `tests/keep_blob_test.cpp`, `test_keep_blob_{saving,write,kernel,fork}{,_nondeferred}{,_large_only}`. Negative control (reuse without the comparison, a local patch to `keptMatches`): the `_nondeferred` write, kernel and fork variants fail with stale data ("page 0 byte 0 = 0, want 101 ... stale data"); the deferred ones pass, rescued by Phase B, as the model says.

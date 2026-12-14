@@ -76,6 +76,7 @@ Dev measurements of the profiles (cloudnew, not for results tables) are in [the 
 | `SMASH_LARGE_CACHE_MB` | reclaim | LargeAlloc block-cache cap, fixed (0 disables). Default: scaled, see `SMASH_LARGE_CACHE_FRAC`. |
 | `SMASH_LARGE_CACHE_FRAC` | reclaim | N: the block-cache cap is max(32 MiB, live large bytes / N), default 1 (#177). |
 | `SMASH_PREFETCH` / `SMASH_PREFETCH_MAX` | faults | Fault prefetch policy: `adaptive` (default; stream-detected, forward, window up to `SMASH_PREFETCH_MAX` pages, default 8), `fixed` (the old ±`kPrefetchWindow` on every fault) or `off`. |
+| `SMASH_KEEP_BLOB` / `SMASH_KEEP_BLOB_CAP_MB` | faults | `1`: keep a page's blob after a read refault or a prefetch and reuse it, instead of running the codec, when the page goes cold again unchanged (verified by decoding and comparing the whole page). Kept bytes are capped at `SMASH_KEEP_BLOB_CAP_MB` (default max(32 MiB, committed heap / 16)). Off by default. |
 | `SMASH_DEFER_PHASES_MS` | compressor | No compression or protection for the first N ms. |
 | `SMASH_NO_MONITOR` | compressor | `1`: no Phase 3 protection-based tracking. |
 | `SMASH_CPU_PRESSURE_CAP` | compressor | `0`: don't cap workers when the CPU is saturated. |

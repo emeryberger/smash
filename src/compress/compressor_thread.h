@@ -2916,6 +2916,10 @@ private:
                 // below folds reads in. The soft-dirty ROI machinery needs the
                 // write-only bit to track data stability independent of reads.
                 const bool written = accessed_[i].load(std::memory_order_relaxed);
+                if (kept_ && kept_[i].data) {
+                    if (!kept_armed_[i]) kept_armed_[i] = 1;  // skip the restore's own write
+                    else if (written) dropKeptOnWrite(i);
+                }
 
                 if (sd_roi) {
                     // Per-page write-clean streak: consecutive ticks unwritten.
@@ -4053,6 +4057,19 @@ private:
         // at the first non-zero word.
         const bool zero_page = pageIsAllZero(worker.page_buf);
 
+        // SMASH_KEEP_BLOB: the blob kept at the last read refault replaces the
+        // codec and the store iff it decodes to exactly this snapshot (see
+        // "Kept blobs"). Any other outcome releases it.
+        bool reuse_kept = false;
+        if (kept_ && kept_[page_idx].data) {
+            if (!zero_page && !observe && is_fast_tier && keptMatches(page_idx, worker.page_buf)) {
+                reuse_kept = true;
+            } else {
+                rstats::g.kb_mismatch.fetch_add(1, std::memory_order_relaxed);
+                releaseKeptLocked(page_idx);
+            }
+        }
+
         // Collect sample for dictionary training (page data in worker's buf)
         if (!zero_page) collectDictSample(page_idx, sc, worker.page_buf);
 
@@ -4066,6 +4083,10 @@ private:
         if (zero_page) {
             // Zero page: skip the codec entirely; the sentinel recorded
             // below carries all the information.
+        }
+        else if (reuse_kept) {
+            comp_size = kept_[page_idx].compressedSize();
+            algo = kept_[page_idx].algorithm();
         }
 #ifdef SMASH_DICT_TRY_BOTH
         else if (algo == CompressAlgo::ZSTD_DICT && worker.compress_buf2) {
@@ -4119,7 +4140,7 @@ private:
         // zstd-1 almost always fails it at zstd-9 too — the retry is wasted
         // CPU with no RSS gain (measured: ~32% of rocksdb pages escalate, 0
         // net RSS benefit). Single-tier leaves such pages uncompressed.
-        if (!zero_page && kDeepTierEnabled && is_fast_tier &&
+        if (!zero_page && !reuse_kept && kDeepTierEnabled && is_fast_tier &&
             (comp_size == 0 || comp_size > static_cast<size_t>(kPageSize * min_ratio))) {
             algo = CompressAlgo::ZSTD;
             zstd_level = kZstdDeepLevel;
@@ -4182,6 +4203,15 @@ private:
         bool cg_spilled = false;
         if (!zero_page && observe) {
             alloc_size = obsBlobCost(comp_size);  // what store() would charge; blob discarded
+        } else if (!zero_page && reuse_kept) {
+            // The kept blob becomes the page's blob (ownership moves; no store).
+            stored = kept_[page_idx].data;
+            alloc_size = kept_[page_idx].alloc_size;
+            kept_bytes_.fetch_sub(static_cast<int64_t>(alloc_size), std::memory_order_relaxed);
+            kept_[page_idx] = {};
+            kept_hash_[page_idx] = 0;
+            kept_armed_[page_idx] = 0;
+            rstats::g.kb_reused.fetch_add(1, std::memory_order_relaxed);
         } else if (!zero_page) {
             // SMASH_CGROUP_SPILL=1 (opt-in): at the critical pressure level,
             // put new blobs in the file-backed spill store. Once written back
@@ -4210,7 +4240,8 @@ private:
         if (!zero_page && have_span && sc < kTotalBucketsPerArena) {
             worker.sc_stats[stats_idx].record(comp_size, kPageSize);
             int tier = is_fast_tier ? 0 : 1;
-            worker.sc_stats[stats_idx].recordCost(tier, comp_elapsed_us);
+            // A reused kept blob says nothing about the codec's cost.
+            if (!reuse_kept) worker.sc_stats[stats_idx].recordCost(tier, comp_elapsed_us);
             // Time-budget: bytes saved this page = (kPageSize - comp_size).
             // Cost is the wall time we spent. Both are cumulative since
             // process start; recomputeMarginalEfficiency reads them and
@@ -4225,7 +4256,7 @@ private:
             // originally chosen arm.  comp_elapsed_us covers the (possibly
             // tier-fallback) work that the choice actually triggered, which
             // is the cost the bandit should learn to avoid.
-            if (cfg.use_ucb && chosen_tier >= 0) {
+            if (cfg.use_ucb && chosen_tier >= 0 && !reuse_kept) {
                 double r = CompressionROI::ucbReward(
                     comp_size, kPageSize, comp_elapsed_us);
                 worker.sc_stats[stats_idx].recordReward(chosen_tier, r);
@@ -4888,6 +4919,8 @@ private:
             // Populate backing before the page becomes readable so a
             // concurrent app load never sees a readable-but-empty page.
             const bool restored = restorePageContents(adj_addr, fault_slots_[slot].buf);
+            const uint64_t keep_hash =
+                (restored && keepCandidate(adj, true)) ? pageHash64(fault_slots_[slot].buf) : 0;
             releaseFaultSlot(slot);
             if (!restored) {  // VMA cap: prefetch is optional, keep it compressed
                 locks_->unlock(adj);
@@ -4898,8 +4931,8 @@ private:
             testNoteRestored(reinterpret_cast<uintptr_t>(adj_addr));
             testStall(kWherePrefetch, kPointRestored, reinterpret_cast<uintptr_t>(adj_addr));
 #endif
-            // Release compressed blob (sharded by page index)
-            releaseBlob(adj);
+            // Release compressed blob (sharded by page index), or keep it aside.
+            if (!(keep_hash && keepBlobLocked(adj, keep_hash))) releaseBlob(adj);
             compressed_[adj] = {};
 #ifdef SMASH_TEST_HOOKS
             testStall(kWherePrefetch, kPointReleased, reinterpret_cast<uintptr_t>(adj_addr));
@@ -7294,6 +7327,121 @@ private:
         store_->release(old_data, old_alloc, page_idx);
     }
 
+    // ── Kept blobs (SMASH_KEEP_BLOB=1) ───────────────────────────────────
+    // A read refault (handleFault) or a prefetch restore normally releases
+    // the page's blob. With SMASH_KEEP_BLOB the blob moves to kept_[i]
+    // instead and the page becomes ACTIVE as before. No restore path ever
+    // reads kept_[i]: it is only a candidate. When the page goes cold again,
+    // compressPage takes its usual snapshot (free slots zeroed) and, instead
+    // of running the codec and storing a new blob, installs the kept one iff
+    // it decodes to exactly that snapshot (keptMatches: 64-bit hash filter,
+    // then decompress + full-page compare). From there on the page follows
+    // the normal path unchanged (COMPRESSED_SHADOW and Phase B's frame
+    // verification, or the non-deferred PROT_NONE reclaim), so the blob a
+    // COMPRESSED page holds always decodes to its snapshot, as without the
+    // flag.
+    //
+    // Correctness therefore does not depend on seeing writes: an update
+    // smash cannot see (read()/recv into the page, process_vm_writev,
+    // /proc/pid/mem, ptrace, madvise by the application, a copy-on-write
+    // write in a fork child, a free and reuse of a slot) only makes the kept
+    // blob a mismatch, released at the next compress attempt. Write tracking
+    // is used only to release a kept blob early (phase 1: dropKeptOnWrite).
+    // model/SmashKeepBlob.tla / .lean: reuse-on-match never installs a stale
+    // blob; reuse-unless-tracked-write does (kernel write, counterexample).
+    //
+    // Access: kept_[i] is read and written under the page lock (fault
+    // handler, prefetchPage, compressPage, phase 1's tryLock), or by the
+    // winner of releaseCompressedPages' ACTIVE -> EMPTY CAS, which owns the
+    // page. Only contiguous-arena pages of the fast tier keep blobs (no
+    // external pages, no spilled blobs). Budget: kept bytes at most
+    // SMASH_KEEP_BLOB_CAP_MB, default max(32 MiB, committed heap / 16);
+    // over it a blob is released as before (kb_capped), and no blob is kept
+    // under cgroup critical pressure.
+    CompressedPageInfo* kept_ = nullptr;
+    uint64_t* kept_hash_ = nullptr;
+    // 0 right after the keep: the restore's own write of the frame shows up
+    // in the next write scan and must not count (as pf_mark_'s Fresh state).
+    // Phase 1 sets it to 1 on its first visit; a write seen after that
+    // releases the kept blob early (dropKeptOnWrite).
+    Relaxed<uint8_t>* kept_armed_ = nullptr;
+    std::atomic<int64_t> kept_bytes_{0};
+    size_t kept_cap_fixed_ = 0;   // SMASH_KEEP_BLOB_CAP_MB in bytes, 0 = default
+
+    static uint64_t pageHash64(const void* p) {
+        const uint64_t* w = static_cast<const uint64_t*>(p);
+        uint64_t h = 0x9E3779B97F4A7C15ULL;
+        for (size_t k = 0; k < kPageSize / 8; ++k) {
+            h ^= w[k] + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            h *= 0xff51afd7ed558ccdULL;
+        }
+        h ^= h >> 33;
+        return h | 1;  // 0 = no hash
+    }
+    size_t keptCapBytes() const {
+        if (kept_cap_fixed_) return kept_cap_fixed_;
+        const size_t heap = vm_ ? vm_->committedPages() * kPageSize / 16 : 0;
+        return heap > (size_t{32} << 20) ? heap : (size_t{32} << 20);
+    }
+    // Page lock held (or page owned). Releases page i's kept blob, if any.
+    void releaseKeptLocked(size_t i) {
+        if (!kept_ || !kept_[i].data) return;
+        store_->release(kept_[i].data, kept_[i].alloc_size, i);
+        kept_bytes_.fetch_sub(static_cast<int64_t>(kept_[i].alloc_size), std::memory_order_relaxed);
+        kept_[i] = {};
+        kept_hash_[i] = 0;
+        kept_armed_[i] = 0;
+    }
+    // A restore of page i (page lock held, compressed_[i] still set) may keep
+    // its blob: a read fault or a prefetch, contiguous arena, fast tier, a
+    // real blob (not the zero-page sentinel), not observe mode.
+    bool keepCandidate(size_t i, bool is_read) const {
+        return kept_ && is_read && i < vm_->contigPages() && compressed_[i].data &&
+               (!page_tier_ || page_tier_[i] == kTierFast) &&
+               !(cg_active_ && cg_level_ == cgroup::Pressure::kCritical);
+    }
+    // Move compressed_[i] to kept_[i]. Returns false (caller releases the
+    // blob as before) if the kept-blob budget is full.
+    bool keepBlobLocked(size_t i, uint64_t hash) {
+        const int64_t sz = static_cast<int64_t>(compressed_[i].alloc_size);
+        if (kept_bytes_.load(std::memory_order_relaxed) + sz > static_cast<int64_t>(keptCapBytes())) {
+            rstats::g.kb_capped.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        releaseKeptLocked(i);  // defensive: a COMPRESSED page has none
+        kept_[i] = compressed_[i];
+        kept_hash_[i] = hash;
+        kept_armed_[i] = 0;
+        kept_bytes_.fetch_add(sz, std::memory_order_relaxed);
+        rstats::g.kb_kept.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    // compressPage, page lock held, snapshot taken and free slots zeroed:
+    // does the kept blob decode to exactly this snapshot?
+    bool keptMatches(size_t i, const void* snapshot) {
+        if (pageHash64(snapshot) != kept_hash_[i]) return false;
+        const int slot = acquireFaultSlot();
+        if (slot < 0) return false;
+        const size_t got = engine_->decompressWithDCtx(
+            slotDCtx(slot), kept_[i].data, fault_slots_[slot].buf,
+            kept_[i].compressedSize(), kPageSize, kept_[i].algorithm(), lookupSizeClass(i));
+        const bool ok = got == kPageSize &&
+                        __builtin_memcmp(fault_slots_[slot].buf, snapshot, kPageSize) == 0;
+        releaseFaultSlot(slot);
+        return ok;
+    }
+    // Phase 1 saw a write on an ACTIVE page that holds a kept blob: the blob
+    // cannot match any more, release it now rather than at the next compress.
+    void dropKeptOnWrite(size_t i) {
+        if (!locks_->tryLock(i)) return;
+        const PageState s = states_->get(i);
+        if ((s == PageState::ACTIVE || s == PageState::ACTIVE_MONITORING) && kept_[i].data) {
+            releaseKeptLocked(i);
+            rstats::g.kb_written.fetch_add(1, std::memory_order_relaxed);
+        }
+        locks_->unlock(i);
+    }
+
     void releaseBlob(size_t page_idx) {
         // Zero-page sentinel: no blob was ever stored.
         if (!compressed_[page_idx].data) return;
@@ -8723,6 +8871,13 @@ public:
         migrate_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_migrate_count");
         mig_bits_ = bootstrapArray<std::atomic<uint64_t>>((max_pages + 63) / 64, "pp_mig_bits");
         recompress_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_recompress_count");
+        if (const char* kb = std::getenv("SMASH_KEEP_BLOB"); kb && kb[0] == '1' && !observe_) {
+            kept_ = bootstrapArray<CompressedPageInfo>(max_pages, "pp_kept_blob");
+            kept_hash_ = bootstrapArray<uint64_t>(max_pages, "pp_kept_hash");
+            kept_armed_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_kept_armed");
+            if (const char* c = std::getenv("SMASH_KEEP_BLOB_CAP_MB"); c && std::atol(c) > 0)
+                kept_cap_fixed_ = static_cast<size_t>(std::atol(c)) << 20;
+        }
         compress_fail_count_ = bootstrapArray<Relaxed<uint8_t>>(max_pages, "pp_compress_fail_count");
         // Soft-dirty ROI per-page arrays: only allocate when the gate is on
         // (~2 bytes/page = ~32 MiB at full VM otherwise wasted). Read the env
@@ -9478,7 +9633,7 @@ public:
         uint64_t tier_success = self->tier_upgrade_success_.load(
             std::memory_order_relaxed);
         size_t spilled = self->spilled_count_.load(std::memory_order_relaxed);
-        char buf[760];
+        char buf[900];
         int n = smash::safe_snprintf(buf, sizeof(buf),
             "[smash stats] [%s] pid=%d committed=%zu  active=%zu  monitor=%zu"
             "  compressing=%zu  compressed=%zu  shadow=%zu  empty=%zu"
@@ -9486,7 +9641,8 @@ public:
             "  reheat=%llu  cold_floor=%u  slo_x256=%u  fault_rate=%llu"
             "  fault_p99_us=%llu  faults=%llu  decomp_fail=%llu  disabled=%d"
             "  inert=%d  trips=%llu  refault_thrash=%llu/%llu"
-            "  cg=%d/%lld/%llu/%llu/%llu/%llu\n",
+            "  cg=%d/%lld/%llu/%llu/%llu/%llu"
+            "  keep=%llu/%llu/%llu/%llu/%llu/%lld\n",
             ts, (int)getpid(), total, active, monitor, compressing, compressed,
             shadow, empty,
             (unsigned long long)tier_success,
@@ -9516,7 +9672,15 @@ public:
             (unsigned long long)self->cg_pressure_ticks_.load(std::memory_order_relaxed),
             (unsigned long long)self->cg_skipped_nonresident_.load(std::memory_order_relaxed),
             (unsigned long long)self->cg_warm_pages_.load(std::memory_order_relaxed),
-            (unsigned long long)self->cg_swapin_pages_.load(std::memory_order_relaxed));
+            (unsigned long long)self->cg_swapin_pages_.load(std::memory_order_relaxed),
+            // SMASH_KEEP_BLOB: kept / reused / mismatched / dropped on write /
+            // not kept (budget) / bytes held now.
+            (unsigned long long)rstats::g.kb_kept.load(std::memory_order_relaxed),
+            (unsigned long long)rstats::g.kb_reused.load(std::memory_order_relaxed),
+            (unsigned long long)rstats::g.kb_mismatch.load(std::memory_order_relaxed),
+            (unsigned long long)rstats::g.kb_written.load(std::memory_order_relaxed),
+            (unsigned long long)rstats::g.kb_capped.load(std::memory_order_relaxed),
+            (long long)self->kept_bytes_.load(std::memory_order_relaxed));
         // Cast to void to silence -Wunused-result on glibc (write is
         // marked __wur there). We're inside a signal handler — there's
         // no useful recovery if write() short-returns.
@@ -10643,6 +10807,11 @@ public:
         g.pf_touched.store(0, std::memory_order_relaxed);
         g.pf_wasted.store(0, std::memory_order_relaxed);
         g.pf_speculative.store(0, std::memory_order_relaxed);
+        g.kb_kept.store(0, std::memory_order_relaxed);
+        g.kb_reused.store(0, std::memory_order_relaxed);
+        g.kb_mismatch.store(0, std::memory_order_relaxed);
+        g.kb_written.store(0, std::memory_order_relaxed);
+        g.kb_capped.store(0, std::memory_order_relaxed);
         g.rss_peak_kb.store(0, std::memory_order_relaxed);
         g.rss_drop_kb.store(0, std::memory_order_relaxed);
         g.rss_drop_peak_kb.store(0, std::memory_order_relaxed);
@@ -11015,6 +11184,12 @@ public:
         put("smash_prefetch_wasted_total %llu\n", (unsigned long long)ld(g.pf_wasted));
         metric("smash_prefetch_speculative_total", "counter", "Adaptive prefetch: non-stream faults given the fixed window because their bucket's faults usually come in adjacent pairs.");
         put("smash_prefetch_speculative_total %llu\n", (unsigned long long)ld(g.pf_speculative));
+        if (kept_) {
+            metric("smash_kept_blob_reused_total", "counter", "SMASH_KEEP_BLOB: recompressions served by a kept blob (no codec).");
+            put("smash_kept_blob_reused_total %llu\n", (unsigned long long)ld(g.kb_reused));
+            metric("smash_kept_blob_bytes", "gauge", "SMASH_KEEP_BLOB: store bytes held by kept blobs.");
+            put("smash_kept_blob_bytes %lld\n", (long long)kept_bytes_.load(std::memory_order_relaxed));
+        }
         metric("smash_compressor_cpu_seconds_total", "counter", "CPU time of the compressor threads.");
         put("smash_compressor_cpu_seconds_total %.6f\n", rstats::compressorCpuNs() / 1e9);
 
@@ -11154,6 +11329,14 @@ public:
             (unsigned long long)ld(g.pf_stream_hits), (unsigned long long)ld(g.pf_speculative),
             (unsigned long long)ld(g.pf_touched),
             (unsigned long long)ld(g.pf_wasted));
+        if (kept_)
+            put("[smash report]   kept blobs: %llu kept at read refaults/prefetch, %llu recompressions "
+                "served without the codec, %llu did not match, %llu dropped on a write, %llu not kept "
+                "(budget %zu MiB); %lld KiB held now\n",
+                (unsigned long long)ld(g.kb_kept), (unsigned long long)ld(g.kb_reused),
+                (unsigned long long)ld(g.kb_mismatch), (unsigned long long)ld(g.kb_written),
+                (unsigned long long)ld(g.kb_capped), keptCapBytes() >> 20,
+                (long long)(kept_bytes_.load(std::memory_order_relaxed) >> 10));
         put("[smash report]   compressor CPU: %.2f s\n", rstats::compressorCpuNs() / 1e9);
 
         // Why nothing was compressed, most specific cause first.
@@ -11803,6 +11986,12 @@ public:
                 }
                 if (!restored) restored = restoreWholeVma(page_idx, buf);
             }
+            // SMASH_KEEP_BLOB: a read fault keeps the blob aside (hash of the
+            // restored contents, taken while the slot still holds them). An
+            // unknown write bit (-1: macOS arm64, Mach path) keeps it too:
+            // reuse is verified, so a write only makes the blob a mismatch.
+            const uint64_t keep_hash =
+                (restored && keepCandidate(page_idx, vm::faultWasWrite() != 1)) ? pageHash64(buf) : 0;
             releaseFaultSlot(slot);
             if (!restored) {
                 // Could not make the page accessible (a neighbor in its VMA
@@ -11823,8 +12012,8 @@ public:
             testNoteRestored(reinterpret_cast<uintptr_t>(page_addr));
             testStall(kWhereFault, kPointRestored, reinterpret_cast<uintptr_t>(page_addr));
 #endif
-            // Release compressed blob (sharded store)
-            releaseBlob(page_idx);
+            // Release compressed blob (sharded store), or keep it aside.
+            if (!(keep_hash && keepBlobLocked(page_idx, keep_hash))) releaseBlob(page_idx);
             compressed_[page_idx] = {};
             if (page_tier_) page_tier_[page_idx] = kTierNone;
 #ifdef SMASH_TEST_HOOKS
@@ -12291,6 +12480,7 @@ public:
             // threadtest's time and its cost swung 2x with ASLR layout.
             if (states_->transition(i, PageState::ACTIVE, PageState::EMPTY)) {
                 if (pstats::g_stamp) [[unlikely]] states_->set(i, PageState::EMPTY);
+                if (kept_ && kept_[i].data) releaseKeptLocked(i);  // we own the page
                 if (obs_stage_) obsClear(i, 1);
                 if (deferred_pending_ && deferred_pending_[i].load(std::memory_order_relaxed))
                     deferred_pending_[i].store(false, std::memory_order_release);
@@ -12317,6 +12507,7 @@ public:
                 releaseBlob(i);
                 compressed_[i] = {};
             }
+            releaseKeptLocked(i);
             if (shadow_tick_) shadow_tick_[i] = 0;
             if (obs_stage_) obsClear(i, 1);
             states_->set(i, PageState::EMPTY);

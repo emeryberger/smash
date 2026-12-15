@@ -1591,12 +1591,15 @@ private:
     std::atomic<uint64_t> be_updates_{0};          // window changes, all buckets
     std::atomic<uint64_t> be_stamped_{0};          // compressions given a window
 
+    // A shared window of 0 (SMASH_THRASH_WINDOW_TICKS=0 or the legacy
+    // back-off: every refault is thrash) overrides the stamps.
     uint32_t pageThrashWindow(size_t page_idx) const {
-        if (be_win_) {
+        const uint32_t shared = thrash_window_.load(std::memory_order_relaxed);
+        if (be_win_ && shared) {
             const uint32_t w = be_win_[page_idx];
             if (w) return w;
         }
-        return thrash_window_.load(std::memory_order_relaxed);
+        return shared;
     }
     bool thrashRefault(size_t page_idx) const {
         const uint32_t w = pageThrashWindow(page_idx);

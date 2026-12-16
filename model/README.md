@@ -197,6 +197,55 @@ every pinned page is PROT_RW and resident) and `NoLostMessage`.
   (`SmashStdioFallback.lean`, unbounded calls): `reachable_safe` (propext
   only), `nofallback_efault`, `probeonly_efault`, `lateflag_efault`.
 
+### Chunked trim with lock handoff (SmashTrimHandoff)
+`CompressStore::trim()` (src/compress/compress_store.h: `trimShardChunked`,
+`trimBinChunked`, `trimHandOff`) takes each shard lock in short holds
+(128 free-list nodes, or 16 madvise runs) and, before each hold, lets a
+store/release that is waiting for the lock (`Shard::waiters`) go first. Between
+two holds a store can take any node, split a slot and push the remainder, or
+release a blob. The pass is correct because of three things:
+- a candidate page (dead at the snapshot) stops being one as soon as a slot
+  on it becomes live (`clearDead`) or a free-list header is written on it
+  (`pushFree`), so only pages that stayed dead with no header on them are
+  decommitted;
+- the walk resumes from the node it kept last only if the bin's `bin_gen`
+  (bumped on every unlink) is unchanged; otherwise it restarts the bin, and
+  after 8 restarts it gives up the region for this pass;
+- the trimmer acquires only when no store/release waits.
+
+`SmashTrimHandoff.tla`: one region, three pages, two bins, the slots of the
+regression scenarios in `tests/test_trim_stress.cpp` (a slot whose split
+remainder's header lands exactly at the start of a dead page; free slots on a
+dead page; a kept node a store can take). One node per hold, so it has every
+interleaving of the code's chunk sizes. Invariants: `NoLiveOnGone`,
+`NoHeaderOnGone`, `NoStaleResume`, `WaitBound` (a waiting store/release waits
+for at most one trim hold), `FreeListed`, `TypeOK`.
+- `_fixed` (the code): no error, 5,382,361 distinct states, depth 49.
+- `_nocleardead_buggy`: `NoLiveOnGone` violated (a store takes a slot on a
+  candidate page after the snapshot; the page is decommitted under it).
+- `_nopushclear_buggy`: `NoHeaderOnGone` violated (the split remainder is
+  pushed on a bin the walk has finished; its header page is decommitted).
+- `_nogen_buggy`: `NoStaleResume` violated (a store takes the walk's cursor
+  node; the walk follows its `next_offset`, which is now blob bytes).
+- `_nohandoff_buggy`: `WaitBound` violated.
+
+`SmashTrimHandoff.lean`, for any slot type, page type, header map, coverage
+relation and number of bins, with the trimmer's steps (snapshot, keep/drop a
+node of any bin in any order, restart, abandon, decommit) interleaved
+arbitrarily with stores, releases, unlinks and pushes: `reachable_safe` (no
+live slot and no free-list header on a decommitted page; propext only),
+`nocleardead_lost`, `nopushclear_lost` (concrete traces, no axioms);
+`resume_sound` (bin_gen unchanged implies the cursor node is still on the
+bin) and `nogen_stale`; `handoff_wait_bound` and `nohandoff_waits_two`.
+
+Not modeled: `resetRegion` during a pass (it clears the candidates and bumps
+every `bin_gen`), several regions, and the cap on the handoff spin
+(`kTrimHandoffSpins` = 2^14): after the cap the trimmer takes the lock
+anyway, so `WaitBound` holds only while each waiter gets the lock within it.
+Whether `dead_bits` matches "no live slot on the page" is the page_live
+accounting, assumed here (the model's snapshot takes any subset of the pages
+with no live slot).
+
 ### Added by the 2026-12 audit (see "2026-12 audit" below)
 TLA+ module + `_buggy` / `_fixed` cfgs + Lean companion for each:
 - `SmashShadowReclaim` — the DEFAULT deferred-reclaim lifecycle with data

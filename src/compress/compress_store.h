@@ -15,6 +15,10 @@
 // Partial reclamation: per-page live-blob counts let trim() (once per
 // compressor tick) return individual pages whose blobs have all been freed,
 // so a mostly-drained region does not keep its freed bytes resident.
+//
+// trim() works in short chunks and hands the shard lock to waiting threads
+// between them (see trim()); SMASH_TRIM_HANDOFF=0 restores the single hold
+// per shard.
 #pragma once
 
 #include "smash/config.h"
@@ -24,7 +28,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#ifdef SMASH_STORE_TEST_HOOKS
+#include <cstdio>
+#endif
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -120,6 +128,20 @@ class CompressStore {
         uint64_t bin_bits[kFreeBinWords];
         uint16_t page_live[kMaxRegionPages];      // live blobs touching page
         uint64_t dead_bits[kMaxRegionPages / 64]; // page_live hit 0; trim pending
+        // Chunked trim (trimShardChunked). cand_bits: the pass's candidate
+        // pages, dead when the pass began; a page leaves the set as soon as
+        // a slot on it becomes live (clearDead) or a free-list node is
+        // written on it (pushFree), and on resetRegion. bin_gen: bumped on
+        // every unlink from a bin, so a walk resuming after the lock was
+        // dropped knows whether its saved position is still in the list.
+        uint64_t cand_bits[kMaxRegionPages / 64];
+        uint32_t bin_gen[kFreeBins];
+#ifdef SMASH_STORE_TEST_HOOKS
+        // Tests: pages trim() or resetRegion() returned to the OS and nothing
+        // has written since. No live blob and no free-list node header may
+        // lie on one (testCheck).
+        uint64_t test_gone[kMaxRegionPages / 64];
+#endif
     };
 
     // Data starts after the header, rounded up to 16-byte alignment.
@@ -142,7 +164,19 @@ class CompressStore {
         if (!isDead(r, p)) { r->dead_bits[p >> 6] |= 1ULL << (p & 63); ++r->dead_count; }
     }
     static void clearDead(Region* r, size_t p) {
+        clearCand(r, p);
         if (isDead(r, p)) { r->dead_bits[p >> 6] &= ~(1ULL << (p & 63)); --r->dead_count; }
+    }
+    static bool isCand(const Region* r, size_t p) {
+        return (r->cand_bits[p >> 6] >> (p & 63)) & 1;
+    }
+    static void clearCand(Region* r, size_t p) {
+        r->cand_bits[p >> 6] &= ~(1ULL << (p & 63));
+    }
+    static bool hasCand(const Region* r) {
+        for (uint64_t w : r->cand_bits)
+            if (w) return true;
+        return false;
     }
 
     // A slot [off, off+size) became live (delta=+1) or free (delta=-1).
@@ -154,15 +188,30 @@ class CompressStore {
             if (delta > 0) {
                 ++r->page_live[p];
                 clearDead(r, p);
+                testTouched(r, p);
             } else if (--r->page_live[p] == 0) {
                 setDead(r, p);
             }
         }
     }
 
+#ifdef SMASH_STORE_TEST_HOOKS
+    static void testTouched(Region* r, size_t p) { r->test_gone[p >> 6] &= ~(1ULL << (p & 63)); }
+    static void testGone(Region* r, size_t p) { r->test_gone[p >> 6] |= 1ULL << (p & 63); }
+    static bool testIsGone(const Region* r, size_t p) { return (r->test_gone[p >> 6] >> (p & 63)) & 1; }
+#else
+    static void testTouched(Region*, size_t) {}
+    static void testGone(Region*, size_t) {}
+#endif
+
     // Return [addr, addr+len) of a region to the OS. Not vm::decommitPages:
     // its bounds check traps on short ranges outside the VmRegion.
     void decommitStore(char* addr, size_t len) {
+#ifdef SMASH_STORE_TEST_HOOKS
+        // Make a wrong decommit visible on every OS (MADV_FREE_REUSABLE may
+        // keep the old bytes): anything still on these pages is destroyed.
+        std::memset(addr, 0xA5, len);
+#endif
         if (pin_mode_ == PinMode::kMlock) vm::unlockPages(addr, len);
 #if defined(__linux__)
         (void)vm::rawMadvise(addr, len, MADV_DONTNEED);
@@ -183,9 +232,35 @@ class CompressStore {
     struct Shard {
         Region* current = nullptr;
         Spinlock lock;
+        // Threads spinning for `lock` in store() / release() (lockShard).
+        // trim() waits for them between chunks: the spinlock is not fair,
+        // and a trim that re-took the lock right after dropping it could
+        // keep a fault waiting for its whole pass.
+        std::atomic<uint32_t> waiters{0};
     };
 
     Shard shards_[kCompressStoreShards];
+    // One trim pass at a time: a pass's candidate bits must not be rewritten
+    // by another pass's snapshot. (trim runs on the compressor thread; this
+    // only guards against a second caller.)
+    std::atomic<bool> trimming_{false};
+
+    // Acquire a shard lock for store() / release(), counting this thread in
+    // shard.waiters while it has to wait.
+    static void lockShard(Shard& shard) SMASH_ACQUIRE(shard.lock) SMASH_NO_TS_ANALYSIS {
+        if (shard.lock.tryLock()) return;
+        shard.waiters.fetch_add(1, std::memory_order_relaxed);
+        shard.lock.lock();
+        shard.waiters.fetch_sub(1, std::memory_order_relaxed);
+    }
+    class SMASH_SCOPED_CAPABILITY ShardGuard {
+        Shard& shard_;
+    public:
+        explicit ShardGuard(Shard& shard) SMASH_ACQUIRE(shard.lock) : shard_(shard) { lockShard(shard_); }
+        ~ShardGuard() SMASH_RELEASE() { shard_.lock.unlock(); }
+        ShardGuard(const ShardGuard&) = delete;
+        ShardGuard& operator=(const ShardGuard&) = delete;
+    };
 
     // Allocate a kRegionSize-aligned region so regionOf() can derive
     // the Region* from any interior pointer via address masking.
@@ -243,10 +318,17 @@ class CompressStore {
         }
         r->offset.store(kDataStart, std::memory_order_relaxed);
         clearBins(r);
+        // Every bin lost its nodes: a chunked trim resuming in this region
+        // must restart its bin walk.
+        for (size_t b = 0; b < kFreeBins; ++b) ++r->bin_gen[b];
         // live_bytes and every page_live[] are already 0; the whole data
         // range was just decommitted, so no trim is pending.
         std::memset(r->dead_bits, 0, sizeof(r->dead_bits));
+        std::memset(r->cand_bits, 0, sizeof(r->cand_bits));
         r->dead_count = 0;
+#ifdef SMASH_STORE_TEST_HOOKS
+        for (size_t p = decommit_start >> pageShift(); p < (r->capacity >> pageShift()); ++p) testGone(r, p);
+#endif
     }
 
     // Try to satisfy an allocation from a region's free list (LIFO,
@@ -268,6 +350,11 @@ class CompressStore {
     // Link the free slot [off, off+size) into its bin. Caller holds the lock.
     static void pushFree(Region* r, uint32_t off, uint32_t size) {
         const size_t b = binOf(size);
+        // The node header is written on this page: a chunked trim that has
+        // already walked this bin would not see the node, so the page must
+        // not be decommitted by the current pass.
+        clearCand(r, off >> pageShift());
+        testTouched(r, off >> pageShift());
         auto* node = reinterpret_cast<FreeNode*>(r->base + off);
         node->size = size;
         node->next_offset = r->bin_head[b];
@@ -325,6 +412,7 @@ class CompressStore {
         if (prev_off == 0) r->bin_head[b] = next_off;
         else reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset = next_off;
         if (r->bin_head[b] == 0) r->bin_bits[b >> 6] &= ~(1ULL << (b & 63));
+        ++r->bin_gen[b];
 
         size_t remainder = slot_size - requested;
         if (remainder >= sizeof(FreeNode)) {
@@ -462,7 +550,7 @@ public:
         int shard_idx = static_cast<int>(page_idx % kCompressStoreShards);
         Shard& shard = shards_[shard_idx];
 
-        LockGuard guard(shard.lock);
+        ShardGuard guard(shard);
         size_t actual_size = 0;
         void* ptr = bumpAlloc(shard, aligned_size, &actual_size);
         if (ptr) {
@@ -486,7 +574,7 @@ public:
         int shard_idx = static_cast<int>(page_idx % kCompressStoreShards);
         Shard& shard = shards_[shard_idx];
 
-        LockGuard guard(shard.lock);
+        ShardGuard guard(shard);
 
         Region* r = regionOf(ptr);
         size_t prev = r->live_bytes.fetch_sub(alloc_size, std::memory_order_relaxed);
@@ -519,50 +607,269 @@ public:
     // a decommitted page; a free slot that merely extends onto one is kept
     // (reusing it faults the page back in as zeros, and accountSlot marks it
     // live again). Returns the number of pages decommitted.
+    //
+    // The walk over a shard's free lists is a chain of cache-missing loads:
+    // on Unbound (2M names, ~160 MB of blobs) one shard took 3-5 ms. Held as
+    // one critical section, that stalled every fault whose blob release
+    // needed the shard (60-75% of the time of faults over 1 ms, and the DNS
+    // p99 with them). So by default the pass works in chunks of at most
+    // kTrimChunkNodes nodes or kTrimChunkRuns decommit runs, drops the lock
+    // between chunks, and before re-taking it waits for threads spinning on
+    // it (Shard::waiters; bounded by kTrimHandoffSpins). Correctness across
+    // the drops (model/SmashTrimHandoff.tla, .lean):
+    //   * candidates: a pass decommits only pages in cand_bits, its snapshot
+    //     of the dead pages; clearDead and pushFree remove a page the moment
+    //     a live slot or a node header lands on it, so a page still in the
+    //     set at decommit time has neither;
+    //   * resumption: a bin walk resumes after its last kept node only if
+    //     the bin's bin_gen is unchanged (no node was unlinked meanwhile, so
+    //     that node is still in the list); otherwise it restarts the bin,
+    //     and after kTrimMaxRestarts it gives the region up for this pass
+    //     (clears its candidates; its pages stay dead for the next pass).
+    // SMASH_TRIM_HANDOFF=0: one hold per shard, as before.
     size_t trim() {
+        static const bool handoff = [] {
+            const char* e = std::getenv("SMASH_TRIM_HANDOFF");
+            return !(e && e[0] == '0');
+        }();
+        bool idle = false;
+        if (!trimming_.compare_exchange_strong(idle, true, std::memory_order_acquire)) return 0;
         dead_since_trim_.store(0, std::memory_order_relaxed);
-        const size_t sh = pageShift();
-        const size_t ps = size_t{1} << sh;
-        const size_t npages = kRegionSize >> sh;
-        const size_t first_data = (kDataStart + ps - 1) >> sh;  // header pages stay
         size_t total = 0;
+        for (int s = 0; s < kCompressStoreShards; ++s)
+            total += handoff ? trimShardChunked(shards_[s]) : trimShardSingleHold(shards_[s]);
+        trimmed_pages_.fetch_add(total, std::memory_order_relaxed);
+        trimming_.store(false, std::memory_order_release);
+        return total;
+    }
+
+    static constexpr unsigned kTrimChunkNodes = 128;    // free-list nodes per hold
+    static constexpr unsigned kTrimChunkRuns = 16;      // madvise runs per hold
+    static constexpr unsigned kTrimMaxRestarts = 8;     // per bin, then skip the region
+    static constexpr unsigned kTrimHandoffSpins = 1u << 14;
+
+private:
+    static size_t firstDataPage() {
+        const size_t ps = size_t{1} << pageShift();
+        return (kDataStart + ps - 1) >> pageShift();  // header pages stay
+    }
+
+    size_t trimShardSingleHold(Shard& shard) {
+        const size_t sh = pageShift();
+        const size_t npages = kRegionSize >> sh;
+        size_t total = 0;
+        LockGuard guard(shard.lock);
+        for (Region* r = shard.current; r; r = r->next) {
+            if (r->dead_count == 0) continue;
+            // 1. Unlink free nodes stored on dead pages.
+            for (size_t b = nextBin(r, 0); b < kFreeBins; b = nextBin(r, b + 1)) {
+                uint32_t prev_off = 0, cur = r->bin_head[b];
+                while (cur != 0) {
+                    auto* node = reinterpret_cast<FreeNode*>(r->base + cur);
+                    uint32_t next = node->next_offset;
+                    if (isDead(r, cur >> sh)) {
+                        if (prev_off == 0) r->bin_head[b] = next;
+                        else reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset = next;
+                        ++r->bin_gen[b];
+                    } else {
+                        prev_off = cur;
+                    }
+                    cur = next;
+                }
+                if (r->bin_head[b] == 0) r->bin_bits[b >> 6] &= ~(1ULL << (b & 63));
+            }
+            // 2. Decommit dead pages in contiguous runs.
+            size_t p = firstDataPage();
+            while (p < npages) {
+                if (!isDead(r, p)) { ++p; continue; }
+                size_t q = p;
+                while (q < npages && isDead(r, q)) ++q;
+                decommitStore(r->base + (p << sh), (q - p) << sh);
+                for (size_t x = p; x < q; ++x) testGone(r, x);
+                total += q - p;
+                p = q;
+            }
+            std::memset(r->dead_bits, 0, sizeof(r->dead_bits));
+            r->dead_count = 0;
+        }
+        return total;
+    }
+
+    enum TrimDrop { kDropWalk = 1, kDropAbandon = 2, kDropDecommit = 3 };
+
+    // Before each chunk (lock not held): let threads spinning on the lock
+    // take it first. Bounded, so a waiter that was descheduled cannot stall
+    // trim.
+    static void trimHandOff(Shard& shard, TrimDrop where) {
+#ifdef SMASH_STORE_TEST_HOOKS
+        if (test_drop_hook_) test_drop_hook_(test_drop_ctx_, static_cast<int>(where));
+#else
+        (void)where;
+#endif
+        for (unsigned i = 0; i < kTrimHandoffSpins &&
+                             shard.waiters.load(std::memory_order_relaxed) != 0; ++i)
+            spinRelax();
+    }
+
+public:
+#ifdef SMASH_STORE_TEST_HOOKS
+    // Tests: called by a chunked trim each time it is about to take a shard
+    // lock (between chunks, with no store lock held), where = TrimDrop.
+    static inline void (*test_drop_hook_)(void*, int) = nullptr;
+    static inline void* test_drop_ctx_ = nullptr;
+
+    // Tests: check the store's structure. Every free-list node must have a
+    // sane header, sit in the bin its size maps to, and lie on a page that
+    // was not returned to the OS since it was last written; every page with
+    // a live blob must not be such a page; bin bits must match the heads.
+    // Returns the number of problems (the first few are printed).
+    size_t testCheck() {
+        size_t bad = 0;
+        const size_t sh = pageShift();
+        auto fail = [&](const char* what, const Region* r, size_t a, size_t b) {
+            if (bad++ < 8) fprintf(stderr, "testCheck: %s (region %p, %zu, %zu)\n", what,
+                                   static_cast<const void*>(r), a, b);
+        };
         for (int s = 0; s < kCompressStoreShards; ++s) {
             LockGuard guard(shards_[s].lock);
             for (Region* r = shards_[s].current; r; r = r->next) {
-                if (r->dead_count == 0) continue;
-                // 1. Unlink free nodes stored on dead pages.
-                for (size_t b = nextBin(r, 0); b < kFreeBins; b = nextBin(r, b + 1)) {
-                    uint32_t prev_off = 0, cur = r->bin_head[b];
-                    while (cur != 0) {
-                        auto* node = reinterpret_cast<FreeNode*>(r->base + cur);
-                        uint32_t next = node->next_offset;
-                        if (isDead(r, cur >> sh)) {
-                            if (prev_off == 0) r->bin_head[b] = next;
-                            else reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset = next;
-                        } else {
-                            prev_off = cur;
+                const size_t end = r->offset.load(std::memory_order_relaxed);
+                for (size_t b = 0; b < kFreeBins; ++b) {
+                    const bool bit = (r->bin_bits[b >> 6] >> (b & 63)) & 1;
+                    if (bit != (r->bin_head[b] != 0)) fail("bin bit mismatch", r, b, r->bin_head[b]);
+                    size_t steps = 0;
+                    for (uint32_t o = r->bin_head[b]; o != 0; ++steps) {
+                        if (steps > kRegionSize / 16) { fail("bin cycle", r, b, o); break; }
+                        if (o < kDataStart || o % 16 != 0 || o >= end) { fail("node offset", r, b, o); break; }
+                        if (testIsGone(r, o >> sh)) fail("node on a decommitted page", r, b, o);
+                        const auto* n = reinterpret_cast<const FreeNode*>(r->base + o);
+                        if (n->size < 16 || n->size % 16 != 0 || o + n->size > end ||
+                            binOf(n->size) != b) {
+                            fail("node header", r, o, n->size);
+                            break;
                         }
-                        cur = next;
+                        o = n->next_offset;
                     }
-                    if (r->bin_head[b] == 0) r->bin_bits[b >> 6] &= ~(1ULL << (b & 63));
                 }
-                // 2. Decommit dead pages in contiguous runs.
-                size_t p = first_data;
-                while (p < npages) {
-                    if (!isDead(r, p)) { ++p; continue; }
-                    size_t q = p;
-                    while (q < npages && isDead(r, q)) ++q;
-                    decommitStore(r->base + (p << sh), (q - p) << sh);
-                    total += q - p;
-                    p = q;
-                }
-                std::memset(r->dead_bits, 0, sizeof(r->dead_bits));
-                r->dead_count = 0;
+                for (size_t p = 0; p < (kRegionSize >> sh); ++p)
+                    if (r->page_live[p] && testIsGone(r, p)) fail("live blob on a decommitted page", r, p, 0);
             }
         }
-        trimmed_pages_.fetch_add(total, std::memory_order_relaxed);
+        return bad;
+    }
+#endif
+
+private:
+
+    // One bin of the chunked walk: unlink the nodes on candidate pages,
+    // kTrimChunkNodes per hold. Returns false if the bin kept changing
+    // under the walk (kTrimMaxRestarts restarts): the caller then gives up
+    // the region for this pass.
+    bool trimBinChunked(Shard& shard, Region* r, size_t b) {
+        const size_t sh = pageShift();
+        uint32_t prev_off = 0;   // last kept node; 0 = none yet (resume at the head)
+        uint32_t gen = 0;
+        bool started = false;
+        unsigned restarts = 0;
+        for (;;) {
+            trimHandOff(shard, kDropWalk);
+            LockGuard guard(shard.lock);
+            if (started && r->bin_gen[b] != gen) {
+                // A node was unlinked while the lock was dropped (maybe the
+                // one at prev_off, now a live blob): the position is stale.
+                if (++restarts > kTrimMaxRestarts) return false;
+                prev_off = 0;
+            }
+            started = true;
+            uint32_t cur = prev_off ? reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset
+                                    : r->bin_head[b];
+            for (unsigned n = 0; cur != 0 && n < kTrimChunkNodes; ++n) {
+                auto* node = reinterpret_cast<FreeNode*>(r->base + cur);
+                const uint32_t next = node->next_offset;
+                if (isCand(r, cur >> sh)) {
+                    if (prev_off == 0) r->bin_head[b] = next;
+                    else reinterpret_cast<FreeNode*>(r->base + prev_off)->next_offset = next;
+                    ++r->bin_gen[b];
+                } else {
+                    prev_off = cur;
+                }
+                cur = next;
+            }
+            if (r->bin_head[b] == 0) r->bin_bits[b >> 6] &= ~(1ULL << (b & 63));
+            if (cur == 0) return true;
+            gen = r->bin_gen[b];
+        }
+    }
+
+    size_t trimShardChunked(Shard& shard) {
+        const size_t sh = pageShift();
+        const size_t npages = kRegionSize >> sh;
+        // 1. Snapshot the dead pages as this pass's candidates. Regions are
+        //    only ever prepended to the chain and never unlinked or unmapped,
+        //    and a region's `next` is set before it is published, so the
+        //    chain from this head can be followed without the lock.
+        Region* head;
+        bool any = false;
+        {
+            LockGuard guard(shard.lock);
+            head = shard.current;
+            for (Region* r = head; r; r = r->next) {
+                if (r->dead_count == 0) {
+                    std::memset(r->cand_bits, 0, sizeof(r->cand_bits));
+                } else {
+                    std::memcpy(r->cand_bits, r->dead_bits, sizeof(r->cand_bits));
+                    any = true;
+                }
+            }
+        }
+        if (!any) return 0;
+        // 2. Unlink the free-list nodes stored on candidate pages. (A region
+        //    with no candidate now has none for the rest of the pass: the set
+        //    only shrinks.)
+        for (Region* r = head; r; r = r->next) {
+            {
+                LockGuard guard(shard.lock);
+                if (!hasCand(r)) continue;
+            }
+            for (size_t b = 1; b < kFreeBins; ++b) {
+                if (trimBinChunked(shard, r, b)) continue;
+                trimHandOff(shard, kDropAbandon);
+                LockGuard guard(shard.lock);
+                std::memset(r->cand_bits, 0, sizeof(r->cand_bits));
+                break;
+            }
+        }
+        // 3. Decommit the pages still in the candidate set, in contiguous runs.
+        size_t total = 0;
+        for (Region* r = head; r; r = r->next) {
+            size_t p = firstDataPage();
+            while (p < npages) {
+                trimHandOff(shard, kDropDecommit);
+                LockGuard guard(shard.lock);
+                for (unsigned runs = 0; p < npages && runs < kTrimChunkRuns;) {
+                    if (!isCand(r, p)) { ++p; continue; }
+                    size_t q = p;
+                    while (q < npages && isCand(r, q)) ++q;
+                    // Candidate => still dead: no live slot touched it since the
+                    // snapshot (clearDead) and no node header was written on it
+                    // (pushFree), and the walk unlinked the nodes there before.
+                    decommitStore(r->base + (p << sh), (q - p) << sh);
+                    for (size_t x = p; x < q; ++x) {
+                        clearCand(r, x);
+                        r->dead_bits[x >> 6] &= ~(1ULL << (x & 63));
+                        --r->dead_count;
+                        testGone(r, x);
+                    }
+                    total += q - p;
+                    p = q;
+                    ++runs;
+                }
+            }
+        }
         return total;
     }
+
+public:
 
     size_t trimmedPages() const { return trimmed_pages_.load(std::memory_order_relaxed); }
     // Free-list nodes visited by store() since start (tests: must stay O(1) per store).

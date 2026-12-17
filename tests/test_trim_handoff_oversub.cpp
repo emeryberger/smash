@@ -47,7 +47,7 @@ struct Blob { void* p; size_t alloc; size_t page; };
 double us(Clock::duration d) { return std::chrono::duration<double, std::micro>(d).count(); }
 std::atomic<unsigned long> g_holds{0};
 void dropHook(void*, int) { g_holds.fetch_add(1, std::memory_order_relaxed); }
-constexpr unsigned long kMaxSpan = 32;
+constexpr unsigned long kMaxSpan = 8;
 }  // namespace
 
 int main() {

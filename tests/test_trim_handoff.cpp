@@ -3,13 +3,14 @@
 // Regression (Unbound DNS p99, after #192): trim() walked a shard's free
 // lists with the shard lock held for the whole shard, 3-5 ms per shard on
 // Unbound. A fault releasing its blob in that shard waited the whole walk,
-// and the resolver's queued queries with it (DNS p99 12 -> 17 ms). Now the
+// and the resolver's queued queries with it (DNS p99 about 10 -> 17 ms). Now the
 // walk works in short chunks and hands the lock to waiting releases.
 //
 // Setup: one shard holding ~750K free 16-byte slots in random list order
 // (so the walk is a chain of cache misses) and one freshly dead page, so
-// trim() walks them all. A second thread releases blobs in the same shard
-// for the whole pass and records how long each release waited. Per trial,
+// trim() walks them all. A second thread releases blobs in the same shard,
+// one every ~2 us from the moment the pass starts, and records how long each
+// release that started during the pass waited. Per trial,
 // ratio = longest wait / pass duration: a single-hold trim makes some
 // release wait for nearly the whole pass (ratio near 1); with the handoff
 // no release waits longer than about one chunk. Five trials, the smallest
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <random>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace smash;

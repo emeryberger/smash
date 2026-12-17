@@ -32,13 +32,16 @@
   the bin's generation is unchanged, because the generation counts unlinks
   and a push never removes a node.
 
-  Part 3, the handoff: with the trimmer acquiring only when no store/release
-  waits, a waiter waits for at most the hold in progress when it arrived. The
-  code caps the handoff spin (kTrimHandoffSpins); that cap is not modeled.
+  Part 3, the handoff: with the trimmer acquiring only when every waiting
+  store/release has been served (tickets), a waiter waits for at most the
+  hold in progress when it arrived, even while it is off a CPU. The old
+  spin-only handoff does not have that bound (spinonly_waits_two). The
+  code's time cap on the wait (kTrimHandoffMaxNs) is not modeled.
 
   Theorems: `reachable_safe` (no live slot on a decommitted page, no free-list
   node header on one), `nocleardead_lost`, `nopushclear_lost`,
-  `resume_sound`, `nogen_stale`, `handoff_wait_bound`, `nohandoff_waits_two`.
+  `resume_sound`, `nogen_stale`, `handoff_wait_bound`, `nohandoff_waits_two`,
+  `spinonly_waits_two`.
 -/
 
 namespace SmashTrimHandoff
@@ -376,49 +379,81 @@ theorem nogen_stale : ∃ (ops : List (Op Unit)) (l : List Unit) (c : Unit),
 
 /-! ## Part 3: the handoff -/
 
+/-- How the trimmer decides to re-take the lock between chunks:
+    `none`   at once (no handoff);
+    `spin`   when no waiter is left, or when the waiter is off a CPU (the
+             first handoff waited only while it spun, and a waiter that is
+             not running does not take the lock during the spin);
+    `ticket` only when every ticket it saw is served (the code). -/
+inductive Mode | none | spin | ticket
+  deriving DecidableEq
+
 /-- One store/release thread and the trimmer. `holds` counts trim holds
     that overlap the current wait. -/
 structure H where
   lockTrim : Bool   -- the trimmer holds the lock
-  waiting  : Bool   -- a store/release waits (waiters != 0)
+  waiting  : Bool   -- a store/release holds an unserved ticket
+  onCpu    : Bool   -- that waiter is running
   holds    : Nat
 
-inductive HStep (handoff : Bool) : H → H → Prop
+def mayAcquire (m : Mode) (h : H) : Prop :=
+  match m with
+  | .none => True
+  | .spin => h.waiting = false ∨ h.onCpu = false
+  | .ticket => h.waiting = false
+
+inductive HStep (m : Mode) : H → H → Prop
   | arriveBusy (h : H) (hl : h.lockTrim = true) (hw : h.waiting = false) :
-      HStep handoff h ⟨true, true, 1⟩
-  | served (h : H) (hl : h.lockTrim = false) (hw : h.waiting = true) :
-      HStep handoff h ⟨false, false, 0⟩
-  | acquire (h : H) (hl : h.lockTrim = false) (hg : handoff = true → h.waiting = false) :
-      HStep handoff h ⟨true, h.waiting, if h.waiting then h.holds + 1 else h.holds⟩
+      HStep m h ⟨true, true, true, 1⟩
+  | offCpu (h : H) (hw : h.waiting = true) : HStep m h ⟨h.lockTrim, true, false, h.holds⟩
+  | onCpu (h : H) (hw : h.waiting = true) : HStep m h ⟨h.lockTrim, true, true, h.holds⟩
+  | served (h : H) (hl : h.lockTrim = false) (hw : h.waiting = true) (hc : h.onCpu = true) :
+      HStep m h ⟨false, false, true, 0⟩
+  | acquire (h : H) (hl : h.lockTrim = false) (hg : mayAcquire m h) :
+      HStep m h ⟨true, h.waiting, h.onCpu, if h.waiting then h.holds + 1 else h.holds⟩
   | releaseLock (h : H) (hl : h.lockTrim = true) :
-      HStep handoff h ⟨false, h.waiting, h.holds⟩
+      HStep m h ⟨false, h.waiting, h.onCpu, h.holds⟩
 
-inductive HReach (handoff : Bool) : H → Prop
-  | init : HReach handoff ⟨false, false, 0⟩
-  | step (a b : H) : HReach handoff a → HStep handoff a b → HReach handoff b
+inductive HReach (m : Mode) : H → Prop
+  | init : HReach m ⟨false, false, true, 0⟩
+  | step (a b : H) : HReach m a → HStep m a b → HReach m b
 
-theorem handoff_wait_bound (h : H) (r : HReach true h) :
+/-- The ticket handoff: a waiter waits for at most the hold in progress
+    when it arrived, however long it is off a CPU. -/
+theorem handoff_wait_bound (h : H) (r : HReach .ticket h) :
     h.holds ≤ 1 ∧ (h.waiting = false → h.holds = 0) := by
   induction r with
   | init => exact ⟨Nat.zero_le _, fun _ => rfl⟩
   | step a b _ hs ih =>
     cases hs with
     | arriveBusy => exact ⟨Nat.le_refl _, fun h => nomatch h⟩
+    | offCpu => exact ⟨ih.1, fun h => nomatch h⟩
+    | onCpu => exact ⟨ih.1, fun h => nomatch h⟩
     | served => exact ⟨Nat.zero_le _, fun _ => rfl⟩
     | acquire _ hg =>
-      have hw := hg rfl
+      have hw : a.waiting = false := hg
       simp only [hw]
       exact ⟨ih.1, fun _ => ih.2 hw⟩
     | releaseLock => exact ih
 
-/-- Without the handoff the trimmer can take the lock again while the
-    release waits: the wait spans two holds (and in the code, any number). -/
-theorem nohandoff_waits_two : HReach false ⟨true, true, 2⟩ := by
-  have r1 : HReach false ⟨true, false, 0⟩ :=
-    .step _ _ .init (.acquire ⟨false, false, 0⟩ rfl (fun h => nomatch h))
-  have r2 : HReach false ⟨true, true, 1⟩ := .step _ _ r1 (.arriveBusy _ rfl rfl)
-  have r3 : HReach false ⟨false, true, 1⟩ := .step _ _ r2 (.releaseLock _ rfl)
-  exact .step _ _ r3 (.acquire ⟨false, true, 1⟩ rfl (fun h => nomatch h))
+/-- Without a handoff the trimmer takes the lock again while the release
+    waits: the wait spans two holds (and in the code, any number). -/
+theorem nohandoff_waits_two : HReach .none ⟨true, true, true, 2⟩ := by
+  have r1 : HReach .none ⟨true, false, true, 0⟩ :=
+    .step _ _ .init (.acquire ⟨false, false, true, 0⟩ rfl trivial)
+  have r2 : HReach .none ⟨true, true, true, 1⟩ := .step _ _ r1 (.arriveBusy _ rfl rfl)
+  have r3 : HReach .none ⟨false, true, true, 1⟩ := .step _ _ r2 (.releaseLock _ rfl)
+  exact .step _ _ r3 (.acquire ⟨false, true, true, 1⟩ rfl trivial)
+
+/-- The spin-only handoff: the waiter goes off its CPU while the trimmer
+    holds the lock, the trimmer's spin runs out, it takes the lock again. -/
+theorem spinonly_waits_two : HReach .spin ⟨true, true, false, 2⟩ := by
+  have r1 : HReach .spin ⟨true, false, true, 0⟩ :=
+    .step _ _ .init (.acquire ⟨false, false, true, 0⟩ rfl (Or.inl rfl))
+  have r2 : HReach .spin ⟨true, true, true, 1⟩ := .step _ _ r1 (.arriveBusy _ rfl rfl)
+  have r3 : HReach .spin ⟨true, true, false, 1⟩ := .step _ _ r2 (.offCpu _ rfl)
+  have r4 : HReach .spin ⟨false, true, false, 1⟩ := .step _ _ r3 (.releaseLock _ rfl)
+  exact .step _ _ r4 (.acquire ⟨false, true, false, 1⟩ rfl (Or.inr rfl))
 
 end SmashTrimHandoff
 
@@ -429,3 +464,4 @@ end SmashTrimHandoff
 #print axioms SmashTrimHandoff.nogen_stale
 #print axioms SmashTrimHandoff.handoff_wait_bound
 #print axioms SmashTrimHandoff.nohandoff_waits_two
+#print axioms SmashTrimHandoff.spinonly_waits_two

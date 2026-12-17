@@ -67,6 +67,11 @@ smash_add_test(test_trim_handoff test_trim_handoff.cpp)
 target_link_libraries(test_trim_handoff PRIVATE Threads::Threads)
 add_test(NAME test_trim_handoff_off COMMAND test_trim_handoff --expect-blocking)
 set_tests_properties(test_trim_handoff_off PROPERTIES ENVIRONMENT "SMASH_TRIM_HANDOFF=0")
+# The handoff with the CPUs oversubscribed (busy threads; on Linux pinned to
+# two CPUs). RUN_SERIAL: its busy threads would slow every test beside it.
+smash_add_test(test_trim_handoff_oversub test_trim_handoff_oversub.cpp)
+target_link_libraries(test_trim_handoff_oversub PRIVATE Threads::Threads)
+set_tests_properties(test_trim_handoff_oversub PROPERTIES RUN_SERIAL TRUE)
 # Chunked trim vs concurrent store / release: scripted lock-drop scenarios
 # (split remainder on a page boundary, store on a candidate page, stale walk
 # position) and a concurrent writers + trimmer run (SMASH_STORE_TEST_HOOKS).

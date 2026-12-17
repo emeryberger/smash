@@ -36,6 +36,8 @@
 #if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
+#include <time.h>
+#include <sched.h>
 #endif
 
 namespace smash {
@@ -232,11 +234,23 @@ class CompressStore {
     struct Shard {
         Region* current = nullptr;
         Spinlock lock;
-        // Threads spinning for `lock` in store() / release() (lockShard).
-        // trim() waits for them between chunks: the spinlock is not fair,
-        // and a trim that re-took the lock right after dropping it could
-        // keep a fault waiting for its whole pass.
-        std::atomic<uint32_t> waiters{0};
+        // Tickets of store() / release() calls that found `lock` taken
+        // (lockShard): `arrivals` counts them when they start waiting,
+        // `served` when they get the lock. trim() waits between chunks until
+        // served catches up with the arrivals it saw: the spinlock is not
+        // fair, and a trim that re-took the lock right after dropping it
+        // could keep a fault waiting for its whole pass. Counting served
+        // tickets, not spinning threads, makes the handoff work when the
+        // waiter is not on a CPU (it yielded inside Spinlock::lockSlow, or
+        // the machine is oversubscribed): trim waits for it to run.
+        std::atomic<uint32_t> arrivals{0};
+        std::atomic<uint32_t> served{0};
+        // Trimmer-only (trim passes are serialized by trimming_): a ticket
+        // the handoff gave up on (kTrimHandoffMaxNs). Until it is served the
+        // handoff only spins, so one descheduled waiter costs a pass one
+        // timeout, not one per chunk.
+        uint32_t stuck_ticket = 0;
+        bool stuck = false;
     };
 
     Shard shards_[kCompressStoreShards];
@@ -245,13 +259,13 @@ class CompressStore {
     // only guards against a second caller.)
     std::atomic<bool> trimming_{false};
 
-    // Acquire a shard lock for store() / release(), counting this thread in
-    // shard.waiters while it has to wait.
+    // Acquire a shard lock for store() / release(), taking a ticket
+    // (Shard::arrivals / served) if it has to wait.
     static void lockShard(Shard& shard) SMASH_ACQUIRE(shard.lock) SMASH_NO_TS_ANALYSIS {
         if (shard.lock.tryLock()) return;
-        shard.waiters.fetch_add(1, std::memory_order_relaxed);
+        shard.arrivals.fetch_add(1, std::memory_order_seq_cst);
         shard.lock.lock();
-        shard.waiters.fetch_sub(1, std::memory_order_relaxed);
+        shard.served.fetch_add(1, std::memory_order_release);
     }
     class SMASH_SCOPED_CAPABILITY ShardGuard {
         Shard& shard_;
@@ -614,8 +628,10 @@ public:
     // needed the shard (60-75% of the time of faults over 1 ms, and the DNS
     // p99 with them). So by default the pass works in chunks of at most
     // kTrimChunkNodes nodes or kTrimChunkRuns decommit runs, drops the lock
-    // between chunks, and before re-taking it waits for threads spinning on
-    // it (Shard::waiters; bounded by kTrimHandoffSpins). Correctness across
+    // between chunks, and before re-taking it waits until every store /
+    // release that was waiting for the lock has had it (Shard::arrivals /
+    // served; spin, then yield and sleep, at most kTrimHandoffMaxNs).
+    // Correctness across
     // the drops (model/SmashTrimHandoff.tla, .lean):
     //   * candidates: a pass decommits only pages in cand_bits, its snapshot
     //     of the dead pages; clearDead and pushFree remove a page the moment
@@ -646,7 +662,10 @@ public:
     static constexpr unsigned kTrimChunkNodes = 128;    // free-list nodes per hold
     static constexpr unsigned kTrimChunkRuns = 16;      // madvise runs per hold
     static constexpr unsigned kTrimMaxRestarts = 8;     // per bin, then skip the region
-    static constexpr unsigned kTrimHandoffSpins = 1u << 14;
+    static constexpr unsigned kTrimHandoffSpins = 1024;       // then yield
+    static constexpr unsigned kTrimHandoffYields = 64;        // then sleep
+    static constexpr long kTrimHandoffSleepNs = 20000;        // per sleep
+    static constexpr uint64_t kTrimHandoffMaxNs = 20000000;   // give up a ticket after 20 ms
 
 private:
     static size_t firstDataPage() {
@@ -697,24 +716,61 @@ private:
 
     enum TrimDrop { kDropWalk = 1, kDropAbandon = 2, kDropDecommit = 3 };
 
-    // Before each chunk (lock not held): let threads spinning on the lock
-    // take it first. Bounded, so a waiter that was descheduled cannot stall
-    // trim.
+    static bool ticketServed(const Shard& shard, uint32_t ticket) {
+        return static_cast<int32_t>(shard.served.load(std::memory_order_acquire) - ticket) >= 0;
+    }
+    static uint64_t monoNs() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    }
+
+    // Before each chunk (lock not held): let every store / release that is
+    // waiting for the lock have it first. A waiter that is not on a CPU
+    // (it yielded in Spinlock::lockSlow, or was preempted) needs the CPU
+    // more than the trimmer does, so after a short spin the trimmer yields,
+    // then sleeps. Bounded: after kTrimHandoffMaxNs the trimmer takes the
+    // lock anyway and, until that ticket is served, only spins.
     static void trimHandOff(Shard& shard, TrimDrop where) {
 #ifdef SMASH_STORE_TEST_HOOKS
         if (test_drop_hook_) test_drop_hook_(test_drop_ctx_, static_cast<int>(where));
 #else
         (void)where;
 #endif
-        for (unsigned i = 0; i < kTrimHandoffSpins &&
-                             shard.waiters.load(std::memory_order_relaxed) != 0; ++i)
+        const uint32_t target = shard.arrivals.load(std::memory_order_seq_cst);
+        if (ticketServed(shard, target)) return;
+        for (unsigned i = 0; i < kTrimHandoffSpins; ++i) {
             spinRelax();
+            if (ticketServed(shard, target)) return;
+        }
+        if (shard.stuck) {
+            if (!ticketServed(shard, shard.stuck_ticket)) return;
+            shard.stuck = false;
+        }
+        const uint64_t t0 = monoNs();
+        for (unsigned n = 0; !ticketServed(shard, target); ++n) {
+            if (n < kTrimHandoffYields) {
+                sched_yield();
+            } else {
+                struct timespec ts = {0, kTrimHandoffSleepNs};
+                nanosleep(&ts, nullptr);
+            }
+            if ((n & 7) == 7 && monoNs() - t0 > kTrimHandoffMaxNs) {
+#ifdef SMASH_STORE_TEST_HOOKS
+                test_handoff_timeouts_.fetch_add(1, std::memory_order_relaxed);
+#endif
+                shard.stuck = true;
+                shard.stuck_ticket = target;
+                return;
+            }
+        }
     }
 
 public:
 #ifdef SMASH_STORE_TEST_HOOKS
     // Tests: called by a chunked trim each time it is about to take a shard
     // lock (between chunks, with no store lock held), where = TrimDrop.
+    static inline std::atomic<unsigned long> test_handoff_timeouts_{0};
     static inline void (*test_drop_hook_)(void*, int) = nullptr;
     static inline void* test_drop_ctx_ = nullptr;
 

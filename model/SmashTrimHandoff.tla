@@ -30,13 +30,17 @@
  * runs per hold, so the code's behaviours are a subset of the model's.
  *
  * Store / release (one client thread): each is one atomic step under the
- * shard lock (lockShard: tryLock, else waiters++ / lock / waiters--).
+ * shard lock (lockShard: tryLock, else take a ticket (arrivals++) / lock /
+ * served++; `waiters` = arrivals - served). A waiting client may be off a
+ * CPU ("waitoff": it yielded in Spinlock::lockSlow, or was preempted); it
+ * can only take the lock while on one.
  *   StorePop(s)  a free slot s is taken whole: unlinked (bin_gen++), live;
  *                accountSlot -> clearDead clears cand for its pages.
  *   StoreSplit   a is taken, u is live, r is pushed (pushFree clears cand
  *                for r's header page).
  *   Release(s)   s live -> pushed on its bin (pushFree).
- * Handoff: the trimmer takes the lock only when no store/release is waiting.
+ * Handoff: the trimmer takes the lock only when every ticket it saw is
+ * served (waiters = 0), whether or not the waiter is on a CPU.
  *
  * Variant:
  *   "fixed"       the code.
@@ -47,6 +51,9 @@
  *   "nogen"       no generation check: the walk resumes from a cursor node a
  *                 store has since taken (following a live blob's bytes).
  *   "nohandoff"   the trimmer re-acquires while a release waits.
+ *   "spinonly"    the first handoff (PR #195 as opened): the trimmer waited
+ *                 only while it spun, so a waiter off a CPU was not waited
+ *                 for (the spin ran out) and the trimmer re-acquired.
  *
  * Invariants:
  *   NoLiveOnGone    no live slot covers a decommitted page
@@ -55,9 +62,9 @@
  *   WaitBound       a waiting store/release waits for at most one trim hold
  *
  * Not modeled: resetRegion (a region emptied mid-pass; it clears cand and
- * bumps every bin_gen), several regions, and the cap on the handoff spin
- * (kTrimHandoffSpins: after 2^14 spins the trimmer takes the lock anyway, so
- * WaitBound holds only while waiters leave within the cap).
+ * bumps every bin_gen), several regions, and the handoff's time cap
+ * (kTrimHandoffMaxNs = 20 ms: after it the trimmer takes the lock anyway, so
+ * WaitBound holds only for waiters that get a CPU within 20 ms).
  *
  * TLC (with -deadlock: terminating, Passes passes):
  *   _fixed.cfg            no error
@@ -65,6 +72,7 @@
  *   _nopushclear_buggy    NoHeaderOnGone violated
  *   _nogen_buggy          NoStaleResume violated
  *   _nohandoff_buggy      WaitBound violated
+ *   _spinonly_buggy       WaitBound violated (waiter off CPU, trimmer re-acquires)
  *)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -95,7 +103,7 @@ VARIABLES
     cursor,    \* last kept node of bin tb, or None
     restarts,
     passes,
-    cpc,       \* client: "idle" | "wait"
+    cpc,       \* client: "idle" | "wait" (on a CPU) | "waitoff" (off one)
     waiters,
     waitHolds, \* trim holds overlapping the current wait
     stale      \* ghost: the walk followed a node no longer in its bin
@@ -172,6 +180,16 @@ Arrive ==
           /\ UNCHANGED << status, bins, dirty, gone, cand >>
     /\ UNCHANGED << lock, tpc, tb, cursor, restarts, passes, stale >>
 
+\* A waiting client loses / regains its CPU (sched_yield, preemption).
+OffCpu ==
+    /\ cpc = "wait" /\ cpc' = "waitoff"
+    /\ UNCHANGED << status, bins, dirty, gone, cand, lock, tpc, tb, cursor, restarts,
+                    passes, waiters, waitHolds, stale >>
+OnCpu ==
+    /\ cpc = "waitoff" /\ cpc' = "wait"
+    /\ UNCHANGED << status, bins, dirty, gone, cand, lock, tpc, tb, cursor, restarts,
+                    passes, waiters, waitHolds, stale >>
+
 Served ==
     /\ cpc = "wait" /\ lock = "free"
     /\ \/ Op
@@ -191,9 +209,11 @@ StartPass ==
 
 Acquire ==
     /\ tpc \in {"snap", "walk", "decommit"} /\ lock = "free"
-    /\ (Variant = "nohandoff" \/ waiters = 0)       \* trimHandOff
+    /\ \/ Variant = "nohandoff"
+       \/ waiters = 0                                  \* trimHandOff: tickets served
+       \/ Variant = "spinonly" /\ cpc = "waitoff"      \* the spin ran out
     /\ lock' = "trim"
-    /\ waitHolds' = IF cpc = "wait" THEN waitHolds + 1 ELSE waitHolds
+    /\ waitHolds' = IF cpc \in {"wait", "waitoff"} THEN waitHolds + 1 ELSE waitHolds
     /\ UNCHANGED << status, bins, dirty, gone, cand, tpc, tb, cursor, restarts,
                     passes, cpc, waiters, stale >>
 
@@ -264,7 +284,7 @@ EndPass ==
     /\ UNCHANGED << status, bins, dirty, gone, lock, tb, cursor, restarts, cpc,
                     waiters, waitHolds, stale >>
 
-Next == Arrive \/ Served \/ StartPass \/ Acquire \/ TrimHold \/ EndPass
+Next == Arrive \/ OffCpu \/ OnCpu \/ Served \/ StartPass \/ Acquire \/ TrimHold \/ EndPass
 
 Spec == Init /\ [][Next]_vars
 
@@ -276,7 +296,7 @@ TypeOK ==
     /\ lock \in {"free", "trim"}
     /\ tpc \in {"idle", "snap", "walk", "decommit", "done"}
     /\ tb \in Bins /\ cursor \in Slots \cup {None}
-    /\ cpc \in {"idle", "wait"} /\ waiters \in {0, 1}
+    /\ cpc \in {"idle", "wait", "waitoff"} /\ waiters \in {0, 1}
 
 NoLiveOnGone == \A s \in Slots : status[s] = "live" => Cover[s] \cap gone = {}
 

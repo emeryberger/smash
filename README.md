@@ -4,7 +4,7 @@
 
 smash is a drop-in `malloc` replacement. It finds the parts of your heap your program isn't using and compresses them in the background. When the program touches that data again, smash decompresses it on the spot. Your program never notices, but its memory footprint shrinks.
 
-- **No code changes, no recompiling, no root, no kernel settings.** Preload one library.
+- **No code changes, no recompiling, no kernel settings.** Preload one library; it runs as an ordinary user ([details](#does-it-need-root)).
 - **Big savings on real software:** 49–78% less memory while serving, on Redis, memcached, RocksDB, SQLite, Unbound, clangd, rust-analyzer and Jupyter (see [results](#what-to-expect)).
 - **Safe to try:** estimate the savings on a running process before you switch, and turn smash off in a live process without a restart.
 
@@ -21,6 +21,17 @@ build/bin/smash run --report -- ./your_server
 That's it. `smash run` starts your program with smash loaded. `--report` prints a summary at exit: how much memory dropped, how much was compressed, and what it cost.
 
 Prefer a package? There are `.deb` and `.rpm` packages, a Docker image and a Homebrew formula. See [docs/INSTALL.md](docs/INSTALL.md).
+
+### Does it need root?
+
+No.
+- **On Linux 6.8+**, smash tracks memory with `userfaultfd` in its user-mode-only form (`UFFD_USER_MODE_ONLY`). Ordinary users can open that form even when `vm.unprivileged_userfaultfd=0`, as on Amazon Linux 2023.
+- **If `userfaultfd` is blocked** (for example by a container's seccomp profile), or on older kernels and macOS, smash falls back to `mprotect`-based tracking. That needs no privileges either, but faults on compressed pages cost more, and memory the program maps itself is not compressed.
+- **To check which mode you got,** run `smash doctor` or look at the `--report` summary.
+
+Only two optional tools need more:
+- `smash-estimate` needs ptrace access to read another process's memory: root, or launch the program through it.
+- The `smash-idled` read-tracking helper runs as root.
 
 **Give it a little time.** smash compresses a page only after it has gone 10 seconds untouched, so a program that exits right away shows no change. smash is built for programs that stay up. To see it act sooner while you experiment, set `SMASH_COLD_TIMEOUT_SEC=2`.
 

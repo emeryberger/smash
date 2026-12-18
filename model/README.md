@@ -620,6 +620,7 @@ stated.
 | SmashAltStackPin: pin new, register, unpin old | `sigaltstackPinned` (smash_heap.h) from both sigaltstack interposers; pins are `pinWaitPage` / `unpinWaitPage`; `releaseAltStackPins` in `threadCleanup` | ✔ (top 16 pages only; a thread that exits without `threadCleanup` keeps its pins: never compressed, no fault) |
 | SmashSmallStackFault: alternate stack + `SA_ONSTACK` always, unless `SMASH_ALTSTACK=0` | `altStackWanted` / `installThreadAltStack` (vm/fault_handler.h:172, 190), `SA_ONSTACK` in both sigactions (781, 878), `SmashHeap::threadInit` (smash_heap.h:2530) | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread; an app `SS_DISABLE` is a residual: `_appdisable_residual_buggy`) |
 | SmashHandlerMask: the mask a handler runs with (app sa_mask, smash's own handler, a chained app handler) | `sigaction` wrapper (linux_syscall_wrappers.cpp) / `smash_sigaction` (smash_heap.cpp, macOS); `handlerMask`, `enterChainedMask` (vm/fault_handler.h) | ✔ added with the fix (go-ycsb); see "Signal handler masks" below |
+| raw madvise(DONTNEED) of an external uffd page smash holds (UFFD_EVENT_REMOVE) | "Discards smash does not see": `removeReaderLoop`, the gate, `zapPendingLocked` / `zapSettleLocked`, the post-MOVE `removedFlag` check, `refillExternalRange` | ✔ `SmashRawDiscard` (protocol as encoded there; see its section) |
 
 ## Ranked gaps, and what covers them now
 
@@ -786,6 +787,16 @@ stated.
 | `SmashUffdMoveBack_master_read_buggy` | violated | **NoDataLoss is violated.** | 114 (at stop) | 17 | 12 |
 | `SmashUffdMoveBack_park_fixed` | pass | No error (exhaustive) | 115 | 15 | - |
 | `SmashUffdMoveBack_retry_fixed` | pass | No error (exhaustive) | 111 | 15 | - |
+| `SmashRawDiscard_blocksettle_buggy` | violated | Error: Deadlock reached. | 94349 | 18 | 15 |
+| `SmashRawDiscard_fixed` | pass | No error (exhaustive) | 3552279 | 50 | - |
+| `SmashRawDiscard_libc_fixed` | pass | No error (exhaustive) | 6881419 | 54 | - |
+| `SmashRawDiscard_noeagain_fixed` | pass | No error (exhaustive) | 4218440 | 50 | - |
+| `SmashRawDiscard_noexit_buggy` | violated | **NoLostWrite is violated.** | 67761 (at stop) | 27 | 26 |
+| `SmashRawDiscard_nofix_buggy` | violated | **NoStaleRead is violated.** | 5433 (at stop) | 17 | 14 |
+| `SmashRawDiscard_nogate_buggy` | violated | **NoStaleRead is violated.** | 24172 (at stop) | 19 | 17 |
+| `SmashRawDiscard_nopostmove_buggy` | violated | **NoStaleRead is violated.** | 19127 (at stop) | 21 | 19 |
+| `SmashRawDiscard_nozpend_buggy` | violated | **NoStaleRead is violated.** | 36954 (at stop) | 23 | 21 |
+| `SmashRawDiscard_twoapps_fixed` | pass | No error (exhaustive) | 766293 | 43 | - |
 
 With 8 TLC workers the violated runs' stop counts and counterexample lengths vary slightly from run to run; the passes are exhaustive and deterministic.
 
@@ -798,6 +809,7 @@ Lean (`lean` 4.36; each file ends with `#print axioms` for its headline theorems
 | `SmashNonDeferredFail.lean` | `handback_safe` (the merged #167 `handBackSnapshotPage`), `fixed_safe` (any σ); `writeback_violates` | propext / none |
 | `SmashForkRestore.lean` | `gate_safe` (the shipped fork gate), `reconcile_safe`, `waitRestores_safe`; `master_violates_stale`, `master_violates_zero`, `publishFirst_violates` (gated restorer only; the free path and the exempt compressor restore are TLC-only) | propext |
 | `SmashUffdMoveBack.lean` | `retry_safe`, `park_safe`, `Chain159.fix_safe` (#159's chain with RW only once the data is in place); `master_violates`, `master_m6_no_data`, `Chain159.shipped_violates` (the merged chain exposes the zero page) | propext / none |
+| `SmashRawDiscard.lean` | `reachable_safe` (the gated REMOVE-event protocol; any number of stores, sequential discards and compress cycles); `nofix_stale`, `nozpend_stale`, `nopostmove_stale` | propext / none |
 | `SmashLockToken.lean` | `fixed_safe` (record_forker, release_all given its premise, linux; any thread/page type, injective nonzero tokens); `macos_violates` | propext / none |
 | existing 8 files | unchanged statements | propext / none (SmashRestoreRace previously also used Classical.choice + Quot.sound via `simp` over `Int` `!=`; now `decide`) |
 
@@ -1011,3 +1023,62 @@ The fix has three parts, each a flag of the model:
 Not modeled: the temporary masks of `sigsuspend` / `ppoll` / `pselect` / `epoll_pwait` (a handler delivered during the call runs with that mask plus its `sa_mask`; a mask with SIGSEGV in it would kill a handler that touches a compressed page; not wrapped, not observed). Raw `rt_sigprocmask` / `rt_sigaction` syscalls (Go's runtime blocks signals with the raw syscall in some paths, e.g. `needm`) bypass every wrapper. Both are hypotheses, not observed failures.
 
 Regression test: `tests/handler_mask_fault_test.cpp` (subtests `samask`: a full-`sa_mask` handler, `SA_NODEFER` with `{SIGSEGV, SIGBUS}`, `signal()` (its mask is checked to have no fault signal); `nested`: the testhooks restore-gap callback raises SIGUSR2 inside smash's restore, whose handler (full `sa_mask`) reads another compressed region). A watchdog fails a hang at 150 s (on macOS a fault with SIGSEGV blocked spins instead of killing).
+
+## Raw discards smash does not see (SmashRawDiscard)
+
+smash compresses cold pages of external mappings (app memory from libc mmap). In uffd mode a reclaim MOVEs the frame out: the page is MISSING and its blob holds the contents; the next access faults and smash restores the blob with UFFDIO_COPY. smash's libc madvise interposer drops the blob before a DONTNEED. A raw madvise(MADV_DONTNEED) syscall, which the Go runtime's scavenger issues, bypasses the interposer. The kernel's zap of a MISSING page is a no-op, so the next access restored the OLD contents where the kernel guarantees zeros. Go 1.26 assumes such memory is zero, and the result was heap corruption. A C test that raw-DONTNEEDs 128 compressed pages reads old data in all 128 on master.
+
+The fix registers external uffd pages on a second userfaultfd with UFFD_FEATURE_EVENT_REMOVE. The kernel then queues a REMOVE event and blocks the madvise until a reader thread read()s it. The madvise is released at the read, before the reader has processed the message; it then zaps and returns. Kernel facts the model uses (Linux 6.12, madvise_dontneed_free / userfaultfd_remove):
+- (a) mmap_changing++, the event is queued, the madvise blocks; (b) the reader's read() releases it; (c) it wakes, mmap_changing--; (d) it zaps (a present frame is freed, a none PTE is untouched); (e) it returns.
+- While mmap_changing > 0, UFFDIO_COPY / ZEROPAGE / MOVE with an ext-ctx destination return EAGAIN.
+- The zap and a MOVE out of the page are atomic with respect to each other (PTE lock).
+- Nothing between (c) and (d) is visible to userspace.
+
+The protocol (`fixed`):
+- **Gate.** A writer-preferring rwlock. Every smash effect on an ext page runs in a SHARED section together with its flag check and its custody transition (custody: COMPRESSED, SHADOW, or a reclaim MOVEd out but not committed). The effects are a restore's COPY or ZEROPAGE, prefetch, reclaim MOVE-out, the verify-mismatch MOVE-back and the compressor's self-fault zero-fill. On EAGAIN the section leaves the gate and re-checks. Locks are always taken page lock, then gate.
+- **Reader.** It takes the gate EXCLUSIVE and read()s. Every tracked page in the range gets zpend_ ("the zap may still come"); a custody page also gets removed_. It releases the gate, then settles flagged custody pages to zero under each page lock, taken with **tryLock** (a busy page is skipped).
+- **Restore.** removed_ set: zero instead (ACTIVE, left MISSING) and clear it. Otherwise COPY the blob.
+- **Reclaim.** zpend_ set: no MOVE. Post-MOVE, removed_ set: drop the frame (ACTIVE + MISSING) and clear. Otherwise commit COMPRESSED, or MOVE the frame back on a mismatch.
+- **zpend_** is cleared only by an observation of the PTE as none, inside one gated section with the clear: a missing fault's zero-fill, the compressor's mincore() == 0 on a page it would snapshot (resident with zpend_ set: skip it), or a libc refill ZEROPAGE that succeeds.
+- **Custody exit** without a settle (MOVE refused with ENOENT, shadow discard, libc kPurge detach) clears removed_. If the frame is still present, it sets zpend_ instead.
+
+The model (`SmashRawDiscard.tla`) has one page and these actors: app threads (load / store / fault), one prefetch restorer, the compressor, the reader, raw discards and libc discards (detach, syscall, refill). Each gated section is two steps (check and effect); an EAGAIN retry waits for mmap_changing = 0, so a stuck retry shows up as a TLC deadlock rather than a livelock. Ghost spec: `allowed` is the set of values a load may return. A store sets it to {v}, plus 0 while a discard is in flight. A discard's begin adds 0; its return removes every version stored before it began. A discard linearizes anywhere in [call, return].
+- `NoStaleRead`: no load returns a nonzero version stored before a returned discard began.
+- `NoLostWrite`: every other load returns an allowed value (a store after a discard returned is never lost).
+- Deadlock checking is on; only the final state stutters. This covers the gate (NoGateDeadlock).
+
+Bounds: MaxW = 2, MaxR = 2, MaxComp = 2.
+
+| cfg | variant | actors | result |
+|---|---|---|---|
+| `_fixed` | the protocol | 1 app, 2 raw discards, prefetch | no error, 3552279 distinct states, depth 50 |
+| `_twoapps_fixed` | the protocol | 2 apps, 1 raw, prefetch | no error, 766293 states, depth 43 |
+| `_libc_fixed` | the protocol | 1 app, 1 raw + 1 libc, prefetch | no error, 6881419 states, depth 54 |
+| `_noeagain_fixed` | no ioctl ever returns EAGAIN | as `_fixed` | no error, 4218440 states, depth 50 |
+| `_nofix_buggy` | master: no events | 1 app, 1 raw, prefetch | NoStaleRead violated (14-state trace: store, compress, discard, the zap is a no-op, restore) |
+| `_nozpend_buggy` | no zpend_ (W2) | 1 app, 1 raw | NoStaleRead violated (21 states: the reader reads with the page ACTIVE, the compressor snapshots and MOVEs it out between (c) and (d), the zap is a no-op, the blob is restored) |
+| `_nogate_buggy` | flag check outside the gate | 1 app, 1 raw, prefetch | NoStaleRead violated (17 states) |
+| `_nopostmove_buggy` | post-MOVE ignores removed_ | 1 app, 1 raw | NoStaleRead violated (19 states: a pre-discard frame MOVEd back after the zap) |
+| `_noexit_buggy` | custody exits keep removed_ | 1 app, 1 raw | NoLostWrite violated (26 states: the stale flag lands on a later custody, whose settle or post-MOVE drop discards a store made after the madvise returned) |
+| `_blocksettle_buggy` | the reader's settle waits for the page lock | 1 app, 2 raw | Deadlock reached (15 states: an app thread holds the page lock and retries a ZEROPAGE that EAGAINs on the second, unread event; the reader blocks on that lock before it can read that event) |
+
+Every row: `TMPDIR=<scratch> ONLY=SmashRawDiscard bash model/run_all.sh <tla2tools.jar> <logdir> 8` (TLC 2026.12.03, 8 workers). Violated runs stop at the first counterexample; the trace is TLC's shortest.
+
+Findings:
+- The first protocol checked flags before the effect, with no gate and no zpend_. TLC found three holes in it:
+  - a verify-mismatch MOVE-back of the pre-discard frame after the zap;
+  - a restore whose load of rm_started_ preceded the reader's increment (prefetch: tryLock, load, then read / zap / return, then check and COPY);
+  - a reader stalled between read() and its flag store, so that its late flag zeroed a store made after the madvise returned.
+
+  The gated redesign also closes W2, which those traces did not show.
+- The redesign as first proposed had two more holes. `_noexit_buggy`: removed_ outlived custody (MOVE refused, then a re-snapshot and a store after the return, then the settle dropped the frame). `_blocksettle_buggy`: the deadlock described in the table. Both are fixed in `fixed`: the custody-exit handoff and the tryLock settle.
+- `_noeagain_fixed` passes, so with the gate, EAGAIN is not needed for these safety properties; the retry only costs time. It is not redundant for liveness reasoning: `_blocksettle_buggy` deadlocks only because of it.
+
+Modeling choices: MOVE-out is issued on the scratch's ctx and does not EAGAIN. "Zero instead" for a flagged COMPRESSED page uses no ioctl. The libc refill ZEROPAGEs the page only if it is ACTIVE and MISSING. The reader's read() takes every queued event. Sequentially consistent memory.
+
+`SmashRawDiscard.lean` abstracts values to their class in the spec: z (zero), c (the current value), o (stored before a discard began, no longer current), n (overwritten after the last begin). Tags are retagged when the spec's current value moves.
+- The model has one page and one discard in flight at a time, with any number in sequence. It allows any number of stores, compress cycles (snapshot, mincore-clear snapshot, shadow discard, MOVE, refused MOVE, commit, MOVE back, drop), restores, reader settles and libc detaches, in any interleaving. Gated sections are atomic steps, and no ioctl fails, so the result does not depend on EAGAIN.
+- `reachable_safe` is an inductive invariant `Inv` with 15 clauses. It shows that every load returns the current value, or zero while zero is allowed.
+- `nofix_stale`, `nozpend_stale` and `nopostmove_stale` are concrete traces to a load of an `o` value.
+- Axioms: `reachable_safe` uses propext only; the three witnesses use none. Checked with `~/.elan/bin/lean` (Lean 4.36). Every match is exhaustive, because a wildcard arm elaborates through Classical.choice.
+- Overlapping discards, the two-step sections, EAGAIN and the deadlock checks are TLC-only.

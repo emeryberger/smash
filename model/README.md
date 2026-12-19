@@ -944,6 +944,13 @@ TLC (run with `-deadlock`, bounded by `MaxTicks` = 5; local, 8 workers):
 - `hold3_same_schedule_blocked`: the `hold2` schedule is not possible with the 3-tick hold.
 - Axioms: none. With a 2-tick hold, the evaluation fails.
 
+**Cost** (same host, 3 interleaved runs × 4 rounds each, load 1.7–2.6):
+- **Lean malloc/free pair.** 7.0 ns on master, 7.1 ns with the fix. Unchanged: the lane compare is still one compare.
+- **Refill-heavy loop.** 1M `malloc(48)` then 1M `free`, so a refill every 16 mallocs and blocks never touched: 20.0 ns per pair on master, 24.2 ns with the fix, 21.2 ns with `SMASH_ALLOC_SETTLE=0`.
+  - Hypothesis, not measured: most of the difference is the settle's write-touch of a block the loop never writes. An application pays that miss on its own first write anyway.
+- **RSS after 20 s idle.** 1.6M small blocks, half freed, `SMASH_COLD_TIMEOUT_SEC=2`: 28.60 / 28.65 MB (uffd, master / fix) and 28.70 / 28.73 MB (classic).
+- **Pages that stay resident.** Pages under the slots of a lane its owner uses every tick are held every tick, so they are not compressed. Idle lanes are not held.
+
 Regression test: `tests/malloc_kernel_write_test.cpp` (Linux x86-64 / aarch64). It writes each fresh block first by an inline-asm `getrandom` syscall:
 - `cache`: the main thread's cached slots after the heap went cold;
 - `refill`: a fresh thread per allocation API at the same call site;
@@ -957,8 +964,8 @@ Measured on the x86-64 test host (AMD EPYC 9R14, Amazon Linux 2023, Linux 6.12),
 | case | master (8b7c7371) | `SMASH_ALLOC_SETTLE=0` | the fix (5 runs) |
 |---|---|---|---|
 | cache (lean malloc) | 128/128 / 128/128 EFAULT | 128/128 / 128/128 | 0/128 / 0/128 |
-| refill, 6 APIs | 48/576 / 48/576 (all aligned_alloc) | 48/576 / 48/576 | 0/576 / 0/576 |
-| pthread_getattr_np | 3/64 / 5/64 failed | 2/64 / 5/64 | 0/64 / 0/64 |
+| refill, 6 APIs | 48/576 / 48/576 (all aligned_alloc) | 48/576 / 24-48/576 | 0/576 / 0/576 |
+| pthread_getattr_np | 3/64 / 5/64 failed | 2/64 / 4-5/64 | 0/64 / 0/64 |
 | large | 0/6 / 0/6 | 0/6 / 0/6 | 0/6 / 0/6 |
 
 On master the `getattr` case first deadlocked inside `pthread_getattr_np`: its realloc was the thread's first arena lookup, which queries the stack base with `pthread_getattr_np` again (a separate bug, fixed on another branch). The test therefore does one malloc in each thread first.

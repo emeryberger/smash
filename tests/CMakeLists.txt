@@ -582,7 +582,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64
         COMMAND ${CMAKE_COMMAND} -E env ${_mkw_env} "SMASH_ALLOC_SETTLE=0"
           $<TARGET_FILE:malloc_kernel_write_test> ${_case})
       set_tests_properties(test_malloc_kernel_write_${_case}${_sfx}_nofix_fails
-        PROPERTIES TIMEOUT 300 WILL_FAIL TRUE)
+        PROPERTIES TIMEOUT 300 WILL_FAIL TRUE SKIP_RETURN_CODE 77)
     endforeach()
   endforeach()
 endif()

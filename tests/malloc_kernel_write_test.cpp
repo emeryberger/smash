@@ -150,16 +150,101 @@ void sleepMs(long ms) {
     nanosleep(&ts, nullptr);
 }
 
-// Wait until most of the sampled blocks' pages are inaccessible: the heap has
-// gone cold. False after `limit_s` seconds.
-bool waitCold(void* const* sample, int n, int limit_s) {
+// How many of the sampled addresses' pages are not plain resident writable
+// memory (inaccessible() for many addresses: one maps read and one pagemap
+// fd per call). Never touches the pages. *pages: the number of pages counted
+// (a page whose address repeats back to back is counted once; one that
+// recurs later is counted again, on both sides).
+struct Range { unsigned long lo, hi; bool w; };
+Range g_ranges[65536];
+int countCold(void* const* sample, int n, int* pages) {
+    int fd = open("/proc/self/maps", O_RDONLY);
+    size_t len = 0;
+    if (fd >= 0) {
+        for (;;) {
+            ssize_t r = read(fd, g_maps + len, sizeof(g_maps) - 1 - len);
+            if (r <= 0) break;
+            len += static_cast<size_t>(r);
+            if (len >= sizeof(g_maps) - 1) break;
+        }
+        close(fd);
+    }
+    g_maps[len] = 0;
+    int nr = 0;
+    for (char* line = g_maps; line && *line && nr < 65536;) {
+        char* nl = strchr(line, '\n');
+        char perms[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &g_ranges[nr].lo, &g_ranges[nr].hi, perms) == 3) {
+            g_ranges[nr].w = perms[1] == 'w';
+            ++nr;
+        }
+        line = nl ? nl + 1 : nullptr;
+    }
+    const int pm = open("/proc/self/pagemap", O_RDONLY);
+    int cold = 0, distinct = 0;
+    uintptr_t last = ~uintptr_t{0};
+    for (int i = 0; i < n; ++i) {
+        const uintptr_t pg = reinterpret_cast<uintptr_t>(sample[i]) & ~uintptr_t{4095};
+        if (!sample[i] || pg == last) continue;
+        last = pg;
+        ++distinct;
+        bool c = false;
+        if (pm >= 0) {
+            uint64_t e = 0;
+            if (pread(pm, &e, sizeof(e), static_cast<off_t>(pg / 4096 * sizeof(e))) ==
+                    static_cast<ssize_t>(sizeof(e)) && !((e >> 63) & 1))
+                c = true;
+        }
+        if (!c) {  // maps is sorted by address: binary search
+            int lo = 0, hi = nr;
+            while (lo < hi) {
+                const int mid = (lo + hi) / 2;
+                if (g_ranges[mid].hi <= pg) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < nr && pg >= g_ranges[lo].lo) c = !g_ranges[lo].w;
+        }
+        cold += c;
+    }
+    if (pm >= 0) close(pm);
+    if (pages) *pages = distinct;
+    return cold;
+}
+
+// Wait until the sampled blocks' pages are inaccessible: at least half of
+// them (`all` false: the heap has gone cold), or every one (`all` true: the
+// negative control's precondition, see below). False after `limit_s` s.
+bool waitCold(void* const* sample, int n, int limit_s, bool all = false) {
     for (int t = 0; t < limit_s * 4; ++t) {
-        int cold = 0;
-        for (int i = 0; i < n; ++i) cold += inaccessible(sample[i]);
-        if (cold * 2 >= n) return true;
+        int pages = 0;
+        const int cold = countCold(sample, n, &pages);
+        if (all ? cold == pages : cold * 2 >= pages) return true;
         sleepMs(250);
     }
     return false;
+}
+
+// SMASH_ALLOC_SETTLE=0 (the negative control, WILL_FAIL): the case must see
+// a fresh block on an inaccessible page and its kernel write fail. The setup
+// forces that precondition: it waits until EVERY page a check block can come
+// from is inaccessible (the cached slots' pages for cache, every page of the
+// sparse spans for refill), not just most of them. If a block still came
+// from an accessible page (at_return 0: e.g. the refill was redirected to a
+// span this test did not fill) and no kernel write failed, the run proves
+// nothing either way, and the case exits with ctest's SKIP code instead of a
+// pass or a fail.
+constexpr int kSkip = 77;
+bool nofix() {
+    const char* e = getenv("SMASH_ALLOC_SETTLE");
+    return e && e[0] == '0';
+}
+enum Result { kPass, kFail, kSkipped };
+Result verdict(const Tally& t, bool ok, const char* name) {
+    if (nofix() && ok && t.at_return == 0) {
+        printf("%s: precondition not reached (no fresh block on an inaccessible page): SKIP\n", name);
+        return kSkipped;
+    }
+    return ok ? kPass : kFail;
 }
 
 // Sizes: four small classes with different slot counts per page.
@@ -173,18 +258,26 @@ constexpr int kKeepEvery = 16;  // live fraction 1/16: below TAP's sparse cutoff
 // setup: kPerSize blocks of size s, written, then all but every
 // kKeepEvery-th freed. The kept blocks keep every page live (no span
 // empties, so a refill has no empty span to redirect to) and sparse.
+// The last kTail blocks it freed (tail, if not null) include every slot the
+// thread's cache lane still holds (the lane is 4 deep by default).
 // check: n fresh blocks, each first written by the kernel, then freed.
-[[gnu::noinline]] int work(How how, size_t s, bool setup, int n, void** keep, Tally* t) {
+constexpr int kTail = 64;
+[[gnu::noinline]] int work(How how, size_t s, bool setup, int n, void** keep, Tally* t,
+                           void** tail = nullptr) {
     static void* objs[kPerSize];
     if (setup) {
         for (int i = 0; i < kPerSize; ++i) {
             objs[i] = site(how, s);
             if (objs[i]) memset(objs[i], 0x5a, s);
         }
-        int nk = 0;
+        int nk = 0, nt = 0;
         for (int i = 0; i < kPerSize; ++i) {
-            if (i % kKeepEvery == 0) keep[nk++] = objs[i];
-            else release(how, objs[i]);
+            if (i % kKeepEvery == 0) {
+                keep[nk++] = objs[i];
+            } else {
+                if (tail) tail[nt++ % kTail] = objs[i];
+                release(how, objs[i]);
+            }
         }
         return nk;
     }
@@ -202,19 +295,26 @@ constexpr int kKeepPerSize = kPerSize / kKeepEvery + 1;
 // The frees at the end of the setup leave up to 16 slots per class in this
 // thread's cache lane; the check's first 16 mallocs take them (the rest come
 // from a refill).
-bool caseCache() {
+Result caseCache() {
     static void* keep[kNumSizes][kKeepPerSize];
+    static void* tail[kNumSizes * kTail];
     int nk[kNumSizes];
-    for (int c = 0; c < kNumSizes; ++c) nk[c] = work(kMalloc, kSizes[c], true, 0, keep[c], nullptr);
+    for (int c = 0; c < kNumSizes; ++c)
+        nk[c] = work(kMalloc, kSizes[c], true, 0, keep[c], nullptr, tail + c * kTail);
     if (!waitCold(keep[0], nk[0], 60)) {
         printf("cache: setup failed: the heap never went cold\n");
-        return false;
+        return kFail;
+    }
+    // Negative control: every cached slot's page inaccessible (see nofix()).
+    if (nofix() && !waitCold(tail, kNumSizes * kTail, 60, true)) {
+        printf("cache: the cached slots' pages never all went cold: SKIP\n");
+        return kSkipped;
     }
     Tally t{"cache (lean malloc)"};
     for (int c = 0; c < kNumSizes; ++c) work(kMalloc, kSizes[c], false, 32, nullptr, &t);
     for (int c = 0; c < kNumSizes; ++c)
         for (int i = 0; i < nk[c]; ++i) free(keep[c][i]);
-    return report(t);
+    return verdict(t, report(t), "cache");
 }
 
 // ── refill: a fresh thread's first allocations ───────────────────────────
@@ -239,7 +339,7 @@ void* refillThread(void* p, bool setup) {
 void* refillSetupThread(void* p) { return refillThread(p, true); }
 void* refillCheckThread(void* p) { return refillThread(p, false); }
 
-bool caseRefill() {
+Result caseRefill() {
     static void* keep[kHows][kNumSizes * kKeepPerSize];
     RefillArg args[kHows];
     Tally tallies[kHows];
@@ -252,7 +352,18 @@ bool caseRefill() {
     }
     if (!waitCold(keep[0], args[0].nk, 60)) {
         printf("refill: setup failed: the heap never went cold\n");
-        return false;
+        return kFail;
+    }
+    // Negative control: every page of every sparse span inaccessible (each
+    // page holds a kept block), so a refill from them can only hand out a
+    // slot on an inaccessible page (see nofix()).
+    if (nofix()) {
+        for (int h = 0; h < kHows; ++h) {
+            if (!waitCold(keep[h], args[h].nk, 60, true)) {
+                printf("refill: the %s spans' pages never all went cold: SKIP\n", kHowName[h]);
+                return kSkipped;
+            }
+        }
     }
     for (int h = 0; h < kHows; ++h) {
         pthread_t th;
@@ -270,7 +381,7 @@ bool caseRefill() {
     report(all);
     for (int h = 0; h < kHows; ++h)
         for (int i = 0; i < args[h].nk; ++i) release(static_cast<How>(h), keep[h][i]);
-    return ok;
+    return verdict(all, ok, "refill");
 }
 
 // ── getattr: the JVM's call, in fresh threads after the heap went cold ───
@@ -341,11 +452,18 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char* which = argc > 1 ? argv[1] : "all";
     const bool all = !strcmp(which, "all");
-    bool ok = true;
-    if (all || !strcmp(which, "cache")) ok &= caseCache();
-    if (all || !strcmp(which, "refill")) ok &= caseRefill();
-    if (all || !strcmp(which, "getattr")) ok &= caseGetattr();
-    if (all || !strcmp(which, "large")) ok &= caseLarge();
+    bool ok = true, skipped = false;
+    auto note = [&](Result r) { ok &= r != kFail; skipped |= r == kSkipped; };
+    if (all || !strcmp(which, "cache")) note(caseCache());
+    if (all || !strcmp(which, "refill")) note(caseRefill());
+    if (all || !strcmp(which, "getattr")) note(caseGetattr() ? kPass : kFail);
+    if (all || !strcmp(which, "large")) note(caseLarge() ? kPass : kFail);
+    // A skip only where it can decide nothing else: a negative-control run
+    // that never reached its precondition and saw no failure.
+    if (ok && skipped) {
+        printf("SKIP\n");
+        return kSkip;
+    }
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

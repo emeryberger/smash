@@ -1374,6 +1374,8 @@ A relaxed load then returns a value some store wrote, so `"torn"` is excluded an
 
 All runs use floor 4 / close 2, hold 3, scan hold 1, window 1. The default is floor 10 / close 5.
 
+The table's runs use NB = 2 blocks. One larger run, `_weak_fixed` with NB = 3 and MaxTicks 5, on the x86-64 test host (TLC, 1 h 42 min), also holds: 3441188766 distinct states, depth 84. Its cfg is not checked in, because it would exceed `run_all.sh`'s 30-minute default timeout. To reproduce it, copy `_weak_fixed.cfg` and set `NB = 3`, `MaxTicks = 5`.
+
 **`SmashAllocScan.lean`** proves the fixed configuration (untorn reads, TAP, no operation across a Phase 1 pass, floor 4 / close 2, window 1) for unbounded ticks.
 - **Abstraction.** One tracked block, which can be any block. Every other block's operation appears only through the stale bit it may drop.
 - **Scan reads.**

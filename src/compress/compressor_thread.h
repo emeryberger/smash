@@ -81,6 +81,8 @@ inline std::atomic<bool> g_smash_skip_external_tracking{false};
 #include <linux/membarrier.h> // MEMBARRIER_CMD_*
 #include <linux/userfaultfd.h> // SMASH_UFFD
 #include <poll.h>               // struct pollfd (REMOVE-event reader)
+#include <sys/eventfd.h>        // the REMOVE-event reader's stop wake
+#include <sys/prctl.h>          // PR_SET_NAME (the REMOVE-event reader)
 #include <sys/ioctl.h>
 #ifndef UFFD_USER_MODE_ONLY
 #define UFFD_USER_MODE_ONLY 1
@@ -634,6 +636,14 @@ class CompressorThread {
         rm_reclaim_drop_{0}, rm_cleared_{0}, rm_refused_{0};
     static inline thread_local bool t_rm_reader_ = false;
     pthread_t rm_thread_{};
+    // The reader runs for the object's lifetime. The process's heap object is
+    // never destroyed, but a test that owns a CompressorThread destroys it,
+    // and the reader must not outlive it (it reads ext_uffd_, the gate, the
+    // VM): ~CompressorThread sets rm_stop_, wakes the reader through
+    // rm_wake_fd_ (an eventfd it polls next to ext_uffd_) and joins it.
+    int rm_wake_fd_ = -1;
+    bool rm_joinable_ = false;
+    std::atomic<bool> rm_stop_{false};
     bool extMiss(size_t i) const {
         return ext_wp_ && i >= vm_->contigPages() && (ext_wp_[i] & kExtMiss);
     }
@@ -1212,16 +1222,19 @@ private:
         pthread_attr_t at;
         pthread_attr_init(&at);
         pthread_attr_setstacksize(&at, 128 * 1024);
-        const bool ok = pthread_create(&rm_thread_, &at, removeReaderEntry, this) == 0;
+        rm_wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        const bool ok = rm_wake_fd_ >= 0 &&
+                        pthread_create(&rm_thread_, &at, removeReaderEntry, this) == 0;
         pthread_attr_destroy(&at);
         if (!ok) {
             vm::g_uffd_ext_fd.store(-1, std::memory_order_seq_cst);
             ext_uffd_ = -1;
             close(fd);
+            if (rm_wake_fd_ >= 0) { close(rm_wake_fd_); rm_wake_fd_ = -1; }
             ext_uffd_fallback();
             return;
         }
-        pthread_detach(rm_thread_);
+        rm_joinable_ = true;  // joined by ~CompressorThread (stopRemoveReader)
         ext_remove_ = true;
 #else
         (void)wp;
@@ -1235,9 +1248,28 @@ private:
         cfg_ext_uffd_ = false;
         uffdLog("[smash] SMASH_UFFD: no UFFD_EVENT_REMOVE for external pages; classic reclaim for them\n");
     }
+    // Stop and join the REMOVE-event reader (see rm_wake_fd_). Only for an
+    // object being destroyed: a discard madvise of a registered range waits
+    // for a reader, so a live heap must keep its reader running.
+    void stopRemoveReader() {
+#ifdef __linux__
+        if (!rm_joinable_) return;
+        rm_stop_.store(true, std::memory_order_release);
+        const uint64_t one = 1;
+        (void)!write(rm_wake_fd_, &one, sizeof(one));
+        pthread_join(rm_thread_, nullptr);
+        rm_joinable_ = false;
+        close(rm_wake_fd_);
+        rm_wake_fd_ = -1;
+#endif
+    }
+public:
+    ~CompressorThread() { stopRemoveReader(); }
+private:
 #ifdef __linux__
     static void* removeReaderEntry(void* arg) {
         t_rm_reader_ = true;
+        prctl(PR_SET_NAME, "smash-rmevents", 0, 0, 0);  // ps / test_stop_no_drain find it by name
         static_cast<CompressorThread*>(arg)->removeReaderLoop();
         return nullptr;
     }
@@ -1247,10 +1279,11 @@ private:
         struct uffd_msg msgs[kMsgs];
         size_t defer[kDefer];
         for (;;) {
-            struct pollfd pfd{ext_uffd_, POLLIN, 0};
-            const int pr = static_cast<int>(syscall(SYS_ppoll, &pfd, 1, nullptr, nullptr, 0));
+            struct pollfd pfd[2] = {{ext_uffd_, POLLIN, 0}, {rm_wake_fd_, POLLIN, 0}};
+            const int pr = static_cast<int>(syscall(SYS_ppoll, pfd, 2, nullptr, nullptr, 0));
+            if (rm_stop_.load(std::memory_order_acquire)) return;
             if (pr < 0 && errno != EINTR) return;
-            if (pr <= 0) continue;
+            if (pr <= 0 || pfd[0].revents == 0) continue;  // only the wake fd: spurious
             // Exclusive from before the read that releases the madvising
             // thread until every page of the event is flagged: no effect on
             // an ext page falls between the two (see ext_uffd_). No page lock
@@ -2903,6 +2936,8 @@ public:
         if (ext_uffd_ >= 0) { close(ext_uffd_); ext_uffd_ = -1; }
         vm::g_uffd_ext_fd.store(-1, std::memory_order_seq_cst);
         ext_remove_ = false;  // no reader here, and no registration (no EVENT_FORK)
+        rm_joinable_ = false;  // the parent's reader thread does not exist here
+        if (rm_wake_fd_ >= 0) { close(rm_wake_fd_); rm_wake_fd_ = -1; }
         vm::g_uffd_off.store(true, std::memory_order_release);  // uffdInit never runs again here
         uffd_mode_ = false;
         wp_scan_ = false;  // child: no uffd-wp registration (soft-dirty again)

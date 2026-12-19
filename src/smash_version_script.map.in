@@ -186,6 +186,8 @@
     sem_wait;
     sem_timedwait;
     sigprocmask;
+    # An app's SIGSEGV/SIGBUS handler is chained to, not installed.
+    sigaction;
     sigaltstack;
     mlock;
     mlock2;

@@ -621,6 +621,7 @@ stated.
 | SmashSmallStackFault: alternate stack + `SA_ONSTACK` always, unless `SMASH_ALTSTACK=0` | `altStackWanted` / `installThreadAltStack` (vm/fault_handler.h:172, 190), `SA_ONSTACK` in both sigactions (781, 878), `SmashHeap::threadInit` (smash_heap.h:2530) | ✔ (threads created through alloc8's `pthread_create` interposer, and the main thread; an app `SS_DISABLE` is a residual: `_appdisable_residual_buggy`) |
 | SmashHandlerMask: the mask a handler runs with (app sa_mask, smash's own handler, a chained app handler) | `sigaction` wrapper (linux_syscall_wrappers.cpp) / `smash_sigaction` (smash_heap.cpp, macOS); `handlerMask`, `enterChainedMask` (vm/fault_handler.h) | ✔ added with the fix (go-ycsb); see "Signal handler masks" below |
 | raw madvise(DONTNEED) of an external uffd page smash holds (UFFD_EVENT_REMOVE) | "Discards smash does not see": `removeReaderLoop`, the gate, `zapPendingLocked` / `zapSettleLocked`, the post-MOVE `removedFlag` check, `refillExternalRange` | ✔ `SmashRawDiscard` (protocol as encoded there; see its section) |
+| the REMOVE-event reader's lifetime (destruction, stop(), fork) | `removeReaderLoop` (the eventfd `rm_wake_fd_`, `rm_stop_`), `stopRemoveReader` from `~CompressorThread`, `resetForFork` | ✔ `SmashReaderLifetime` (see its section) |
 
 ## Ranked gaps, and what covers them now
 
@@ -1082,3 +1083,39 @@ Modeling choices: MOVE-out is issued on the scratch's ctx and does not EAGAIN. "
 - `nofix_stale`, `nozpend_stale` and `nopostmove_stale` are concrete traces to a load of an `o` value.
 - Axioms: `reachable_safe` uses propext only; the three witnesses use none. Checked with `~/.elan/bin/lean` (Lean 4.36). Every match is exhaustive, because a wildcard arm elaborates through Classical.choice.
 - Overlapping discards, the two-step sections, EAGAIN and the deadlock checks are TLC-only.
+
+## The REMOVE-event reader's lifetime (SmashReaderLifetime)
+
+The reader (`removeReaderLoop`, above) loops: build the pollfd from the object's fields, ppoll, check `rm_stop_`, read the event (this releases the madvise that queued it), handle it. Every step reads the `CompressorThread`. Before the fix it was a detached thread that nothing stopped. The process's heap object is never destroyed, but `test_stop_no_drain` destroys the `CompressorThread` it owns, and the reader went on reading the freed object. CI's TSan job reported it: a read of `ext_uffd_` in `removeReaderLoop` racing `operator delete` in `main`.
+
+The fix:
+- The reader also polls an eventfd (`rm_wake_fd_`).
+- `~CompressorThread` calls `stopRemoveReader`: set `rm_stop_`, write the eventfd, join the reader, then the object is freed.
+- `stop()` (the exit path) leaves the reader running, because a discard madvise of a registered range waits for it while the heap lives.
+- `resetForFork` clears `rm_joinable_` and closes the child's copy of the eventfd. A fork child has no reader: Linux copies only the calling thread, and there is no EVENT_FORK registration.
+
+`SmashReaderLifetime.tla` models these actors:
+- the app: up to MaxD discards, each waiting for the reader; `stop()` at any point;
+- the destructor, after the app is done;
+- the reader, whose ppoll returns on an event, the eventfd or spuriously (EINTR);
+- a fork child (no reader; its discards do not wait).
+
+`NoUseAfterFree`: the reader never reads the freed object. Deadlock checking is on, and the only stuttering state is the end, so a join that never returns or a discard never answered shows up as a deadlock. `Terminates` (weak fairness on every step but the spurious return): the destructor completes.
+
+| cfg | variant | result |
+|---|---|---|
+| `_fixed` | the fix; parent and fork child; MaxD = 2 | no error, `Terminates` holds; 142 distinct states, depth 23 |
+| `_detached_buggy` | master: detached reader, no stop, no join | `NoUseAfterFree` violated (5-state trace: the app finishes, the destructor frees, the reader builds its pollfd) |
+| `_stopkills_buggy` | a wrong fix: `stop()` stops the reader | deadlock (6 states: `stop()`, a discard, the reader exits before reading it; the discard is never answered) |
+| `_noforkreset_buggy` | the fix without the `resetForFork` part | deadlock (3 states: a fork child's destructor joins a reader the child does not have) |
+
+TLC 2026.12.03 via `ONLY=SmashReaderLifetime bash model/run_all.sh` (4 workers, macOS). It is not in `TERMINATING`: deadlock checking stays on.
+
+`SmashReaderLifetime.lean` uses the same steps, with the discard count abstracted away, so the app may issue any number of discards, in the parent or a fork child. Everything is decided by `decide +kernel` over the 21504-state space.
+- `reachable_safe`: every reachable state satisfies the inductive invariant `Inv` (11 clauses), so `uaf` stays false. The object is freed only once the reader has exited or when there is none, and a fork child never joins.
+- `destroy_terminates`: from every reachable state where the destructor has started, every path frees the object within 8 steps. Once the eventfd is written no spurious return is possible, so the join returns.
+- `discard_answered`: from every reachable state where a discard waits, every path that leaves out spurious ppoll returns answers it within 10 steps, so `stop()` never strands it.
+- Witnesses: `detached_uaf`, `stopkills_hangs` and `noforkreset_hangs` are concrete paths from an initial state.
+- Axioms: `reachable_safe`, `destroy_terminates` and `discard_answered` use propext only; the three witnesses use none. Checked with `~/.elan/bin/lean` (Lean 4.37.1, 34 s). Every match is exhaustive.
+
+Regression test: `test_stop_no_drain` destroys the `CompressorThread` and checks that no thread named `smash-rmevents` is left. Before the fix it fails 10 of 10 runs in Release; under TSan it also fails 10 of 10 and reports 2 races. With the fix it passes 10 of 10 in both, with 0 races (the x86-64 test host, 2026-12-19).

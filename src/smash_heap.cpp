@@ -1719,6 +1719,19 @@ extern "C" int smash_sigprocmask(int how, const sigset_t* set, sigset_t* old) {
         how, keepFaultSignals(how, set, &copy), old);
 }
 
+// sigaction: an application's SIGSEGV/SIGBUS handler is chained to, not
+// installed, and the application never sees smash's handler as the old one
+// (FaultHandler::appSigaction; see the Linux wrapper). libSystem's signal()
+// and sigset() do not call through this interposer; ensureInstalled() takes
+// such a handler back as before, and the chain-cycle breaker covers it.
+using sigaction_fn = int(*)(int, const struct sigaction*, struct sigaction*);
+extern "C" int smash_sigaction(int sig, const struct sigaction* act, struct sigaction* old);
+SMASH_INTERPOSE(smash_sigaction, sigaction);
+extern "C" int smash_sigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+    if (smash::vm::FaultHandler::appSigaction(sig, act, old)) return 0;
+    return reinterpret_cast<sigaction_fn>(smash_interpose_smash_sigaction.original)(sig, act, old);
+}
+
 // sigaltstack: never compress an alternate signal stack (handlers, smash's
 // SA_ONSTACK one included, run on it). Same as the Linux wrapper.
 using sigaltstack_fn = int(*)(const stack_t*, stack_t*);

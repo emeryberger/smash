@@ -2376,6 +2376,26 @@ SMASH_VISIBLE int sigprocmask(int how, const sigset_t* set, sigset_t* old) {
     return real_sigprocmask(how, set, old);
 }
 
+// sigaction: an application's SIGSEGV/SIGBUS handler is recorded as the
+// handler smash's fault handler chains to, and the application is told the
+// disposition it would have had without smash as the old one, never smash's
+// handler (FaultHandler::appSigaction). Otherwise an application that chains
+// to the old handler (HotSpot) and smash's periodic take-back of SIGSEGV
+// chained to each other forever on a fault neither owns. Every other signal,
+// and SIGSEGV/SIGBUS while smash's handler is not running, pass through.
+// signal(), sigset() and bsd_signal() call glibc's internal __sigaction and
+// do not reach this wrapper; a handler installed that way is taken back by
+// ensureInstalled() as before, and the chain-cycle breaker covers it.
+// glibc exports sigaction as a weak alias of __sigaction, the fallback while
+// dlsym can't be called.
+SMASH_VISIBLE int sigaction(int sig, const struct sigaction* act, struct sigaction* old) {
+    if (smash::vm::FaultHandler::appSigaction(sig, act, old)) return 0;
+    using fn_t = int(*)(int, const struct sigaction*, struct sigaction*);
+    SMASH_LAZY_RESOLVE(fn_t, sigaction);
+    if (real_sigaction) return real_sigaction(sig, act, old);
+    return smash::vm::realSigaction(sig, act, old);
+}
+
 // sigaltstack: signal handlers (smash's included, SA_ONSTACK) run on the
 // alternate stack, so it must never be compressed: untrack it (restoring
 // any compressed page) before the kernel starts using it.

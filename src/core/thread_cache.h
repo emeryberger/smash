@@ -85,7 +85,18 @@ class ThreadCache {
         uint16_t& count;
     };
     Lane lane(int i) { return Lane{ptrs_[i], counts_[i]}; }
-    uint16_t laneCount(int i) const { return counts_[i] & kCountMask; }
+    uint16_t laneCount(int i) const { return __atomic_load_n(&counts_[i], __ATOMIC_RELAXED) & kCountMask; }
+
+    // Every store to a lane's slots or count, by the owner and by refill /
+    // drain / reset, is a single atomic store (relaxed: the same plain
+    // `mov` / `str` on x86-64 and arm64). The compressor's scan reads them
+    // from another thread (markCachedLanes); a plain store there was a C++
+    // data race, which the compiler may tear or split, and a torn or
+    // invented slot value the scan reads in a tick in which the owner also
+    // drops the stale bit leaves a cached slot unheld (model/
+    // SmashAllocScan.tla, `_tornread_buggy`).
+    static void putSlot(void** slot, void* p) { __atomic_store_n(slot, p, __ATOMIC_RELAXED); }
+    static void putCount(uint16_t& count, uint16_t n) { __atomic_store_n(&count, n, __ATOMIC_RELAXED); }
 
     // Stale lane: the compressor's cached-slot scan sets this bit in a lane's
     // count (an atomic OR from the coordinator thread) to say "the pages of
@@ -144,9 +155,11 @@ public:
     // alone. Reads the owners' arrays without synchronization: a stale
     // count or pointer only names a page that need not be held (harmless);
     // a slot pushed after the read is seen on the next tick (the residual
-    // windows are in model/README.md, SmashAllocSettle).
+    // windows are in model/README.md, SmashAllocSettle; the interleavings of
+    // this loop with the owner's loads and stores are checked in
+    // SmashAllocScan). Every access on both sides is atomic, so a slot
+    // value read here is one some store wrote, never a torn one.
     template <class F>
-    __attribute__((no_sanitize("thread")))
     static void markCachedLanes(F&& f) {
         for (ThreadCache* tc = registry().load(std::memory_order_acquire); tc; tc = tc->reg_next) {
             for (int i = 0; i < kCacheLanes * kNumClasses; ++i) {
@@ -197,7 +210,7 @@ public:
         // past the lane.
         const uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED);
         if (n < kPerLaneDepth) [[likely]] {
-            c.ptrs[n] = ptr;
+            putSlot(&c.ptrs[n], ptr);
             __atomic_store_n(&c.count, static_cast<uint16_t>(n + 1), __ATOMIC_RELAXED);
             return true;
         }
@@ -246,9 +259,11 @@ public:
     // Drain all classes, routing pointers to their arena's slab.
     void drainAll(Slab* all_slabs, PageMap* page_map);
 
-    // Reset for reuse from pool
+    // Reset for reuse from pool. Per-lane atomic stores, not a memset: the
+    // scan may OR a stale bit into a count meanwhile (it then reads as a
+    // stale empty lane, which the next refill or drain clears).
     void reset() {
-        __builtin_memset(counts_, 0, sizeof(counts_));
+        for (auto& n : counts_) putCount(n, 0);
         pool_next = nullptr;
     }
 

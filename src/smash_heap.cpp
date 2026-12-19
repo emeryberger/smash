@@ -412,30 +412,25 @@ void* ThreadCache::refill(uint8_t sc, uint8_t arena, Slab* slab) {
     size_t batch = kThreadCacheBatchSize;
     if (batch > static_cast<size_t>(kPerLaneDepth)) batch = kPerLaneDepth;
 
+    // The batch is built in a local buffer and published into the lane by
+    // atomic stores (see putSlot): the compressor's scan may be reading the
+    // lane's slots under a count it loaded before the lane emptied.
+    void* buf[kPerLaneDepth];
+    size_t got = 0;
     // Magazine fast path: try to satisfy the refill from the lock-free depot
     // (a batch a peer thread freed). No slab lock_, no bitmap scan.
-    if (Slab::magazineEnabled()) {
-        size_t got = slab->allocateBatchMag(c.ptrs);
-        if (got > 0) {
-            if (g_alloc_settle_armed.load(std::memory_order_relaxed)) {
-                if (auto settle = g_alloc_settle_page)
-                    settleRefillBatch(c.ptrs, got, classSize(sc), settle);
-            }
-            c.count = static_cast<uint16_t>(got - 1);
-            return c.ptrs[got - 1];
-        }
-    }
-
-    size_t got = slab->allocateBatch(c.ptrs, batch);
+    if (Slab::magazineEnabled()) got = slab->allocateBatchMag(buf);
+    if (got == 0) got = slab->allocateBatch(buf, batch);
     if (got == 0) return nullptr;
     if (g_alloc_settle_armed.load(std::memory_order_relaxed)) {
         if (auto settle = g_alloc_settle_page)
-            settleRefillBatch(c.ptrs, got, classSize(sc), settle);
+            settleRefillBatch(buf, got, classSize(sc), settle);
     }
 
     // Return one, keep the rest in cache
-    c.count = static_cast<uint16_t>(got - 1);
-    return c.ptrs[got - 1];
+    for (size_t k = 0; k + 1 < got; ++k) putSlot(&c.ptrs[k], buf[k]);
+    putCount(c.count, static_cast<uint16_t>(got - 1));
+    return buf[got - 1];
 }
 
 namespace {
@@ -568,9 +563,10 @@ void ThreadCache::drainAll(Slab* all_slabs, PageMap* page_map) {
     for (int ln = 0; ln < kCacheLanes; ++ln) {
         for (int sc = 0; sc < kNumClasses; ++sc) {
             auto c = this->lane(ln * kNumClasses + sc);
-            const uint16_t n = c.count & kCountMask;  // a stale lane drains as any other
+            // A stale lane drains as any other.
+            const uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED) & kCountMask;
             if (n > 0) drainRangeToSlabs(c.ptrs, 0, n, static_cast<uint8_t>(sc), all_slabs, page_map);
-            c.count = 0;
+            putCount(c.count, 0);
         }
     }
 }

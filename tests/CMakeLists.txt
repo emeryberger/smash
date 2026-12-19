@@ -164,6 +164,22 @@ if(APPLE)
 endif()
 add_test(NAME test_contention COMMAND test_contention)
 
+# The compressor's cached-slot scan reading thread caches while their owners
+# push and pop (ThreadCache::markCachedLanes): atomic accesses on both sides
+# (run under ThreadSanitizer by the CI stress job), slot values never torn,
+# fresh blocks kernel-writable.
+add_executable(test_cache_scan_race
+  test_cache_scan_race.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/smash_heap.cpp
+  ${printf_SOURCE_DIR}/printf.cpp
+)
+target_include_directories(test_cache_scan_race PRIVATE ${SMASH_TEST_INCLUDE_DIRS})
+target_link_libraries(test_cache_scan_race PRIVATE alloc8::headers lz4_static libzstd_static ${CMAKE_DL_LIBS})
+if(APPLE)
+  target_compile_options(test_cache_scan_race PRIVATE -ftls-model=initial-exec)
+endif()
+add_test(NAME test_cache_scan_race COMMAND test_cache_scan_race)
+
 # Exit path: stop() keeps compressed pages compressed and the fault handler
 # installed; a read after stop() decompresses on demand (needs LZ4 + zstd).
 add_executable(test_stop_no_drain test_stop_no_drain.cpp ${printf_SOURCE_DIR}/printf.cpp)

@@ -1,11 +1,11 @@
 # smash
 
-**Cut your server's memory in half, without touching its code.**
+**Shrink your server's memory, often by half or more, without touching its code.**
 
 smash is a drop-in `malloc` replacement. It finds the parts of your heap your program isn't using and compresses them in the background. When the program touches that data again, smash decompresses it on the spot. Your program never notices, but its memory footprint shrinks.
 
 - **No code changes, no recompiling, no kernel settings.** Preload one library; it runs as an ordinary user ([details](#does-it-need-root)).
-- **Big savings on real software:** 49–78% less memory while serving, on Redis, memcached, RocksDB, SQLite, Unbound, clangd, rust-analyzer and Jupyter (see [results](#what-to-expect)).
+- **Big savings on real software:** 49–78% less memory while serving on Redis, memcached, RocksDB, Unbound, clangd, rust-analyzer, Jupyter and SQLite as a time-series store, and 14–20% on SQLite running TPC-C (see [results](#what-to-expect)).
 - **Safe to try:** estimate the savings on a running process before you switch, and turn smash off in a live process without a restart.
 
 by [Emery Berger](http://www.emeryberger.org), University of Massachusetts Amherst and Amazon Web Services
@@ -53,7 +53,8 @@ glibc `malloc` against smash with default settings, median of at least 3 runs:
 | memcached | 1,321 → 523 MiB (**−60%**) | 1.09× the throughput; p99 0.135 → 0.159 ms |
 | Redis | 1,253 → 293 MiB (**−77%**) | 0.82× the throughput; p99 0.30 → 0.43 ms |
 | RocksDB | 281 → 62 MB (**−78%**) | 0.95× the throughput |
-| SQLite (in-memory) | 491 → 180 MB (**−63%**) | 0.93× the throughput |
+| SQLite, in-memory time series (old rows go cold) | 491 → 180 MB (**−63%**) | 0.93× the throughput |
+| SQLite, TPC-C order entry (1.3 GB database) | 1,664 → 1,438 MiB (**−14%**) with an 8 GiB page cache; 2,027 → 1,630 MiB (**−20%**) in memory | 0.99× / 0.77× the throughput; p99 0.75–4.6× glibc's, by transaction type |
 | Unbound DNS resolver | 1,617 → 833 MiB (**−49%**) | same throughput; p99 0.9 → 5.2 ms |
 | clangd (indexing LLVM) | 2,952 → 1,393 MiB (**−53%**) | indexing 53 → 121 s; completion 1.5–2× slower |
 | rust-analyzer | 3,900 → 918 MiB (**−76%**) | start-up 23 → 32 s; requests up to 1.8× slower at p99 |
@@ -62,6 +63,7 @@ glibc `malloc` against smash with default settings, median of at least 3 runs:
 How to read it:
 - **Data you use often stays fast.** Queries that touch only hot data are within 3–8% of glibc on SQLite and RocksDB.
 - **The first touch of compressed data costs a decompression,** tens to hundreds of microseconds. Programs that keep coming back to data soon after it was compressed pay the most; Unbound is the example above. To trade memory for latency, use `SMASH_PROFILE=latency`, which waits 30 s before compressing.
+- **Savings depend on how much data goes cold.** A time-series store, where old rows are rarely read, saves the most. A workload whose hot set is spread across all its data, like a key-value benchmark with skewed reads over the whole database (YCSB), saves nothing while it runs.
 - **Peak memory may not drop.** During a fast load everything is in use, so there is little to compress yet. Peak RSS ranged from 48% below glibc's (rust-analyzer) to 14% above (RocksDB).
 
 [docs/RESULTS.md](docs/RESULTS.md) has every metric, idle numbers, the setup and the caveats. [docs/ZSWAP.md](docs/ZSWAP.md) compares smash with Linux's zswap.
@@ -73,6 +75,7 @@ How to read it:
 **Not for:**
 - **Short-lived processes** (compilers, batch jobs): they finish before anything goes cold.
 - **Programs that touch all their memory constantly:** nothing is ever cold.
+- **Databases whose data lives in files and the OS cache,** such as SQLite with its default small page cache: the data isn't on the heap, so there is nothing for smash to compress.
 - **Hard memory caps at peak:** smash lowers steady-state memory, not the peak.
 - **Garbage-collected runtimes** (the JVM, Go, Node): not supported.
 

@@ -37,6 +37,38 @@ What the table shows:
 | Redis | 1,253 → 293 MiB (−77%) | −93% | 0.82× | 0.18 → 0.22 ms | 0.30 → 0.43 ms |
 | memcached | 1,321 → 523 MiB (−60%) | −92% | 1.09× | 0.095 → 0.087 ms | 0.135 → 0.159 ms |
 
+### SQLite on standard benchmarks: TPC-C and YCSB
+
+The paper workload above is SQLite as an in-memory time-series store. It fills once and then queries only the newest 5% of rows, which is close to the best case for smash. These runs use standard benchmarks instead, in three configurations:
+- an in-memory database (`:memory:`);
+- a file-backed database (WAL, `synchronous=NORMAL`) with an 8 GiB page cache that holds the whole database;
+- a file-backed database with SQLite's default page cache.
+
+**Harnesses:**
+- **TPC-C:** `py-tpcc`, ported to Python 3, with 15 warehouses (about 1.3 GB). The client is single-threaded, with no think time.
+- **YCSB:** a small C program that replays go-ycsb's SQLite workload with the same schema, keys and scrambled Zipfian distribution. It uses 1M records, about 1.35 GB.
+
+**Runs:** each loads the data, idles for 60 s, then runs for 180 s. There are 3 interleaved runs per configuration; cells are medians. Memory is the mean RSS during the run phase.
+
+| Workload | Configuration | RSS while running (glibc → smash) | RSS at end of idle | Throughput |
+|---|---|---|---|---|
+| TPC-C | in memory | 2,027 → 1,630 MiB (−20%) | 1,564 → 903 MiB (−42%) | 0.77× |
+| TPC-C | file, 8 GiB cache | 1,664 → 1,438 MiB (−14%) | 1,564 → 838 MiB (−46%) | 0.99× |
+| TPC-C | file, default cache | 30 → 30 MiB | 30 → 30 MiB | 1.00× |
+| YCSB-A (50% reads, 50% updates) | in memory | 1,485 → 1,576 MiB (+6%) | 1,485 → 977 MiB (−34%) | 0.73× |
+| YCSB-A | file, 8 GiB cache | 1,485 → 1,573 MiB (+6%) | 1,485 → 961 MiB (−35%) | 0.98× |
+| YCSB-A | file, default cache | 6 → 12 MiB | 6 → 12 MiB | 1.00× |
+| YCSB-B (95% reads) | in memory | 1,485 → 1,578 MiB (+6%) | 1,485 → 986 MiB (−34%) | 0.73× |
+| YCSB-B | file, 8 GiB cache | 1,485 → 1,576 MiB (+6%) | 1,485 → 941 MiB (−37%) | 0.74× |
+| YCSB-B | file, default cache | 6 → 12 MiB | 6 → 12 MiB | 0.95× |
+
+What the table shows:
+- **Idle memory drops 34–46%** wherever the data is on the heap. Most of that saving disappears once a workload touches data across the whole database.
+- **YCSB's skewed hot set is spread across the whole database.** smash compresses pages that are read again soon after, with 260K–455K decompressions per run. Add the compressed store and smash's own overhead, and RSS while running ends up 6% above glibc's; peak RSS is 18% above.
+- **TPC-C leaves more data cold** and still saves 14–20% while running.
+- **Latency:** p99 is 1.5–4.6× glibc's on most transaction and operation types. With the 8 GiB cache, TPC-C's New-Order and Delivery p99 are lower than glibc's (0.75× and 0.82×).
+- **Default page cache:** SQLite's heap is about 2 MiB and the data lives in the kernel's file cache, so smash has nothing to compress. It adds a few MiB of its own and costs nothing in speed.
+
 ## DNS: Unbound 1.17 resolver
 
 The resolver fills its cache with 2M names from a local authoritative server. It is then queried at 2,000 queries/s with a Zipfian (skewed) mix.

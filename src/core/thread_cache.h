@@ -9,6 +9,7 @@
 #include "size_classes.h"
 #include "../util/spinlock.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,22 @@ namespace smash {
 // Forward declarations
 class Slab;
 class PageMap;
+
+// ── Fresh blocks the kernel can write (CompressorThread::settleAllocPage) ──
+// A slot handed out by a refill can lie on a page smash has made
+// inaccessible: COMPRESSED (PROT_NONE, or uffd MISSING), COMPRESSING,
+// COMPRESSED_SHADOW or a PROT_READ / PROT_NONE monitoring arm. The
+// application's first user-mode access faults and is served, but a first
+// write issued by the kernel from inside libc (glibc's pthread_getattr_np
+// reallocs a cpuset buffer and fills it with an internal sched_getaffinity)
+// gets EFAULT: no interposer runs and the fault handler only sees user-mode
+// faults. ThreadCache::refill settles every page of the batch it hands out
+// through g_alloc_settle_page (installed by SmashHeap once the compressor
+// exists; null with SMASH_ALLOC_SETTLE=0), and only once the compressor has
+// run a phase that can change a page's protection (g_alloc_settle_armed).
+// Slots already in a lane are covered by the stale bit (kStaleBit below).
+inline std::atomic<bool> g_alloc_settle_armed{false};
+inline void (*g_alloc_settle_page)(uintptr_t) = nullptr;
 
 class ThreadCache {
     // Per-(lane, size-class) cache. The cache has kCacheLanes independent lanes;
@@ -68,7 +85,21 @@ class ThreadCache {
         uint16_t& count;
     };
     Lane lane(int i) { return Lane{ptrs_[i], counts_[i]}; }
-    uint16_t laneCount(int i) const { return counts_[i]; }
+    uint16_t laneCount(int i) const { return counts_[i] & kCountMask; }
+
+    // Stale lane: the compressor's cached-slot scan sets this bit in a lane's
+    // count (an atomic OR from the coordinator thread) to say "the pages of
+    // these slots may be compressed from the next tick on". With the bit set
+    // the count is >= kPerLaneDepth, so the lean allocate and deallocate both
+    // fail their usual compare and take the slow path (refill / drain), which
+    // settles every slot of the lane (settleStaleLane) and clears the bit. No
+    // extra instruction on the lean paths.
+    static constexpr uint16_t kStaleBit = 0x8000;
+    static constexpr uint16_t kCountMask = 0x7FFF;
+    static_assert(kPerLaneDepth < kStaleBit, "lane depth must leave the stale bit free");
+    // Owner thread, slow path: settle the slots of a stale lane, clear the
+    // bit. Returns the lane's count. (smash_heap.cpp)
+    uint16_t settleStaleLane(Lane c, uint8_t sc);
 
     static int idx(uint8_t arena, uint8_t sc) {
         int lane = arena & (kCacheLanes - 1);
@@ -77,17 +108,69 @@ class ThreadCache {
 
 public:
     ThreadCache* pool_next;
+    // Every cache ever created, linked once and never unlinked (a cache
+    // returned to the pool is reset, so it lists nothing). Read by the
+    // compressor's cached-slot scan (markCachedLanes).
+    ThreadCache* reg_next = nullptr;
 
     ThreadCache() {
         __builtin_memset(counts_, 0, sizeof(counts_));
         pool_next = nullptr;
     }
 
+    static std::atomic<ThreadCache*>& registry() {
+        static std::atomic<ThreadCache*> head{nullptr};
+        return head;
+    }
+    static void registerCache(ThreadCache* tc) {
+        ThreadCache* h = registry().load(std::memory_order_relaxed);
+        do {
+            tc->reg_next = h;
+        } while (!registry().compare_exchange_weak(h, tc, std::memory_order_release,
+                                                   std::memory_order_relaxed));
+    }
+
+    // Compressor thread, each tick: for every non-empty lane of every
+    // thread's cache that is not stale, set the lane's stale bit and call
+    // f(ptr, object_size) for each slot it holds. A slot sits in a cache
+    // marked allocated in its span's bitmap while its page can cool and be
+    // compressed, and the lean malloc hands it out with no check; with the
+    // bit set the owner's next use of the lane settles its slots first.
+    // f holds the slots' pages for the tick (CompressorThread::
+    // holdCachedRange): an owner operation that read the count before the
+    // OR and stores it after loses the bit, and the next tick sees the lane
+    // as not stale again and holds it again. A lane still stale a tick later
+    // is skipped, so its pages can be compressed while the owner leaves it
+    // alone. Reads the owners' arrays without synchronization: a stale
+    // count or pointer only names a page that need not be held (harmless);
+    // a slot pushed after the read is seen on the next tick (the residual
+    // windows are in model/README.md, SmashAllocSettle).
+    template <class F>
+    __attribute__((no_sanitize("thread")))
+    static void markCachedLanes(F&& f) {
+        for (ThreadCache* tc = registry().load(std::memory_order_acquire); tc; tc = tc->reg_next) {
+            for (int i = 0; i < kCacheLanes * kNumClasses; ++i) {
+                uint16_t n = __atomic_load_n(&tc->counts_[i], __ATOMIC_RELAXED);
+                if (!n || (n & kStaleBit)) continue;
+                __atomic_fetch_or(&tc->counts_[i], kStaleBit, __ATOMIC_SEQ_CST);
+                if (n > kPerLaneDepth) n = kPerLaneDepth;
+                const size_t sz = kSizeClasses[i % kNumClasses].size;
+                for (uint16_t k = 0; k < n; ++k) {
+                    void* p = __atomic_load_n(&tc->ptrs_[i][k], __ATOMIC_RELAXED);
+                    if (p) f(reinterpret_cast<uintptr_t>(p), sz);
+                }
+            }
+        }
+    }
+
     // Allocate from the arena-specific bucket for this size class.
+    // count - 1 < depth: false for an empty lane and for a stale one.
     void* allocate(uint8_t sc, uint8_t arena) {
         auto c = lane(idx(arena, sc));
-        if (c.count > 0) [[likely]] {
-            return c.ptrs[--c.count];
+        const uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED);  // once: see kStaleBit
+        if (static_cast<uint16_t>(n - 1) < kPerLaneDepth) [[likely]] {
+            __atomic_store_n(&c.count, static_cast<uint16_t>(n - 1), __ATOMIC_RELAXED);
+            return c.ptrs[n - 1];
         }
         return nullptr;
     }
@@ -97,16 +180,25 @@ public:
     void* allocate(uint8_t sc) {
         for (int a = 0; a < kMaxArenas; ++a) {
             auto c = lane(idx(a, sc));
-            if (c.count > 0) return c.ptrs[--c.count];
+            const uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED);
+            if (static_cast<uint16_t>(n - 1) < kPerLaneDepth) {
+                __atomic_store_n(&c.count, static_cast<uint16_t>(n - 1), __ATOMIC_RELAXED);
+                return c.ptrs[n - 1];
+            }
         }
         return nullptr;
     }
 
-    // Free to the correct arena bucket. Returns false if full.
+    // Free to the correct arena bucket. Returns false if full or stale (the
+    // caller then drains, which settles a stale lane).
     bool deallocate(uint8_t sc, uint8_t arena, void* ptr) {
         auto c = lane(idx(arena, sc));
-        if (c.count < kPerLaneDepth) [[likely]] {
-            c.ptrs[c.count++] = ptr;
+        // One load: a reload after the compressor set kStaleBit would index
+        // past the lane.
+        const uint16_t n = __atomic_load_n(&c.count, __ATOMIC_RELAXED);
+        if (n < kPerLaneDepth) [[likely]] {
+            c.ptrs[n] = ptr;
+            __atomic_store_n(&c.count, static_cast<uint16_t>(n + 1), __ATOMIC_RELAXED);
             return true;
         }
         return false;
@@ -205,7 +297,9 @@ inline ThreadCache* newThreadCache() {
 
     // Allocate from bootstrap
     void* mem = BootstrapAlloc::instance().allocate(sizeof(ThreadCache), alignof(ThreadCache), "thread_cache");
-    return new (mem) ThreadCache();
+    ThreadCache* fresh = new (mem) ThreadCache();
+    ThreadCache::registerCache(fresh);
+    return fresh;
 }
 
 // Return ThreadCache to pool for reuse

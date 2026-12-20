@@ -49,6 +49,11 @@ smash_add_test(test_vm_region test_vm_region.cpp)
 # Page-lock owner tokens across fork(), with a forced token collision
 # (SMASH_TEST_HOOKS is defined in the source; header-only, no libsmash).
 smash_add_test(test_page_lock_fork test_page_lock_fork.cpp)
+# Fork gate slot table: a nested entry never waits for a second slot (akka-uct
+# hang: every slot held by a thread about to nest). Header-only.
+smash_add_test(test_fork_gate_slots test_fork_gate_slots.cpp)
+target_link_libraries(test_fork_gate_slots PRIVATE Threads::Threads)
+set_tests_properties(test_fork_gate_slots PROPERTIES TIMEOUT 60)
 
 # Thread-exit alternate-stack release leaves no registered (dangling) stack
 smash_add_test(test_altstack_release test_altstack_release.cpp)

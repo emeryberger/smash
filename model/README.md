@@ -1406,6 +1406,12 @@ The table's runs use NB = 2 blocks. One larger run, `_weak_fixed` with NB = 3 an
 - `Span::slotPageWarmForCache`: the re-check uses the tag's rule (not COMPRESSED / COMPRESSING / COMPRESSED_SHADOW, cold < close) with no short cut. `SMASH_ALLOC_SETTLE=0` restores the old re-check and, outside TAP, the old free path (the negative controls).
 - The lean entry points are unchanged: `xxmalloc`, `xxfree`, `xxcalloc`, `xxrealloc` disassemble to the same instructions (75, 41, 98, 160) on master and the fix (x86-64 Release, addresses normalized).
 
+**Cost** (x86-64 test host, 2026-12-22, 1-minute load 5.5–7.6, from another job on other CPUs):
+- Orders 0, 3 and 4: the lean malloc/free pair is unchanged, at 7.1–7.6 ns on both builds.
+- Order 2, which has no lean paths, pays the re-check on every free: 14.9 → 18.6 ns per pair.
+- Order 0: a free of a block on a cold page now goes to the span, 10.6 → 12.8 ns (uffd).
+- Compressor CPU time and RSS over 20 s idle are unchanged within the spread.
+
 **Regression test:** the `coldfree` case of `tests/malloc_kernel_write_test.cpp`. The setup leaves 1/16 of each of four small classes live, so every page stays sparse and live; after the heap goes cold it frees each kept block and at once mallocs the same size from the same call site, and writes the new block first with a `getrandom` syscall. Tests: `test_malloc_kernel_write_coldfree_ageorder{0,2,4}{,_nouffd}`, `test_malloc_kernel_write_coldfree_ageorder3_nouffd` (the default order on its own: in `all` the earlier cases have compressed a page first, which hides the short cut), and the `WILL_FAIL` controls `test_malloc_kernel_write_coldfree_ageorder0{,_nouffd}_nofix_fails` and `test_malloc_kernel_write_coldfree_nouffd_nofix_fails`, run with `SMASH_COLD_FREE=0` (this fix off, the refill settle still on). Order 1 has no lean paths and sends frees in aged spans to the span; it passed on master (0/1500, no block on an inaccessible page) and is not registered.
 
 Results on the x86-64 test host, `SMASH_COLD_TIMEOUT_SEC=1`, 2026-12-22 (EFAULT / blocks, 5 runs each):

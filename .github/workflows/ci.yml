@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [all, large]
+        case: [suite1, suite2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,13 +42,34 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSMASH_BUILD_TESTS=ON \
             -DALLOC8_DIR="$GITHUB_WORKSPACE/alloc8"
-          cmake --build build -j --target smash malloc_kernel_write_test
-      - name: Loop malloc_kernel_write_test ${{ matrix.case }}
+          if [ "${{ matrix.case }}" = all ]; then
+            cmake --build build -j --target smash malloc_kernel_write_test
+          else
+            cmake --build build -j
+          fi
+      # The whole suite, serially as CI runs it, without LDIAG: the build
+      # logs any fresh large block (uffd mode) with a non-present page, in
+      # any test. ctest -V keeps passing tests' output.
+      - name: Full ctest with the diagnostic build
+        if: matrix.case != 'all'
         working-directory: smash
         run: |
           set +e
           mkdir -p out
-          n=100; [ "${{ matrix.case }}" = large ] && n=200
+          ctest --test-dir build -V --timeout 120 > out/ctest.txt 2>&1
+          echo "ctest rc=$?"
+          grep -E "tests passed|tests failed|\*\*\*Failed|Timeout" out/ctest.txt | tail -20
+          echo "ldiag lines: $(grep -c '\[ldiag\]' out/ctest.txt)"
+          grep -B3 '\[ldiag\]' out/ctest.txt | head -60
+          grep -E "^large |EFAULT \(page" out/ctest.txt | head -20
+          [ "$(grep -c '\[ldiag\]' out/ctest.txt)" = 0 ]
+      - name: Loop malloc_kernel_write_test ${{ matrix.case }}
+        if: matrix.case == 'all'
+        working-directory: smash
+        run: |
+          set +e
+          mkdir -p out
+          n=100
           fails=0; missing=0
           for i in $(seq 1 $n); do
             env LDIAG=1 LD_PRELOAD=$PWD/build/libsmash.so SMASH_UFFD=1 SMASH_DEFER_PHASES_MS=0 \

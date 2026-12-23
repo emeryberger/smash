@@ -197,7 +197,7 @@ namespace ldiag {
 template <class PS, class VR>
 inline void block(const char* what, void* mem, size_t pages, unsigned tick, PS* ps, VR* vr, bool alloc) {
     if (pages < 256 || !vr || !vr->inContigArena(reinterpret_cast<uintptr_t>(mem))) return;
-    if (!on() && !alloc) return;
+    if (!on() && (!alloc || vm::uffdFd() < 0)) return;  // classic mode: decommitted pages are not present
     long first;
     const long miss = missing(mem, pages, &first);
     if (!on() && miss == 0) return;

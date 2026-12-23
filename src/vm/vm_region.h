@@ -201,7 +201,7 @@ class VmRegion {
         // Decommit the pages (release physical backing).
         vm::decommitPages(e->addr, e->num_pages * kPageSize);
         vm::uffdZeroFill(e->addr, e->num_pages * kPageSize);
-        if (e->num_pages >= 256) {
+        if (e->num_pages >= 256 && vm::uffdFd() >= 0) {
             long first;
             const long miss = ldiag::missing(e->addr, e->num_pages, &first);
             if (ldiag::on() || miss) ldiag::log("decommit-filled", e->addr, e->num_pages, 0, -1, miss, first);

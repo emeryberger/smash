@@ -19,6 +19,7 @@
 #include "page_state.h"
 #include "../core/bootstrap_alloc.h"
 #include "../util/waker.h"
+#include "../util/ldiag.h"
 #include "../util/spinlock.h"
 #include "../util/thread_signals.h"
 
@@ -200,6 +201,11 @@ class VmRegion {
         // Decommit the pages (release physical backing).
         vm::decommitPages(e->addr, e->num_pages * kPageSize);
         vm::uffdZeroFill(e->addr, e->num_pages * kPageSize);
+        if (e->num_pages >= 256) {
+            long first;
+            const long miss = ldiag::missing(e->addr, e->num_pages, &first);
+            if (ldiag::on() || miss) ldiag::log("decommit-filled", e->addr, e->num_pages, 0, -1, miss, first);
+        }
 
         // NOW add to free list (safe - pages are decommitted and PROT_RW).
         // CRITICAL: newFreeRun() POPS shard.free_pool (the FreeRun recycle
@@ -564,6 +570,7 @@ public:
                         run->page_index += num_pages;
                         run->page_count -= num_pages;
                     }
+                    ldiag::g_src = 0;
                     return base_ + page_idx * kPageSize;
                 }
                 prev = &run->next;
@@ -588,6 +595,7 @@ public:
                         run->page_count -= num_pages;
                     }
                     other.lock.unlock();
+                    ldiag::g_src = 1;
                     return base_ + page_idx * kPageSize;
                 }
                 prev = &run->next;
@@ -604,6 +612,7 @@ public:
         }
         void* addr = base_ + start * kPageSize;
         ensureCommitted(start + num_pages);
+        ldiag::g_src = 2;
         return addr;
     }
 

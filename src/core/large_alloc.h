@@ -13,6 +13,7 @@
 #include "../vm/platform_mem.h"
 #include "../vm/vm_region.h"
 #include "../vm/page_state.h"
+#include "../util/ldiag.h"
 
 #include <cstddef>
 #include <cstdlib>
@@ -189,6 +190,22 @@ private:
     std::atomic<size_t> live_{0};
 };
 
+class LargeAlloc;
+namespace ldiag {
+// Log a VmRegion block event (>= 256 pages): every event when LDIAG=1,
+// and always when an allocation returns a non-present page.
+template <class PS, class VR>
+inline void block(const char* what, void* mem, size_t pages, unsigned tick, PS* ps, VR* vr, bool alloc) {
+    if (pages < 256 || !vr || !vr->inContigArena(reinterpret_cast<uintptr_t>(mem))) return;
+    if (!on() && !alloc) return;
+    long first;
+    const long miss = missing(mem, pages, &first);
+    if (!on() && miss == 0) return;
+    const int st = (first >= 0 && ps) ? (int)ps->get(vr->pageIndex(reinterpret_cast<uintptr_t>(mem)) + (size_t)first) : -1;
+    log(what, mem, pages, tick, st, miss, first);
+}
+}
+
 class LargeAlloc {
     Spinlock lock_;
     PageMap* page_map_;
@@ -204,9 +221,11 @@ public:
     // (VmRegion blocks to the region, direct mappings to the OS).
     void onTick() {
         uint32_t now = tick_.fetch_add(1, std::memory_order_relaxed) + 1;
-        cache_.purgeIdle(now, [this](Span* sp, size_t pages) {
-            if (vm_region_ && vm_region_->inContigArena(reinterpret_cast<uintptr_t>(sp->base)))
+        cache_.purgeIdle(now, [this, now](Span* sp, size_t pages) {
+            if (vm_region_ && vm_region_->inContigArena(reinterpret_cast<uintptr_t>(sp->base))) {
+                ldiag::block("purge", sp->base, pages, now, page_states_, vm_region_, false);
                 vm_region_->releasePages(sp->base, pages);
+            }
             else
                 vm::unmapPages(sp->base, pages * kPageSize);
             recycleSpanDescriptor(sp);
@@ -268,6 +287,8 @@ public:
             if (span) {
                 mem = span->base;
                 num_pages = static_cast<uint32_t>(rounded);
+                ldiag::g_src = -1;
+                ldiag::block("alloc-pop", mem, num_pages, tick_.load(), page_states_, vm_region_, true);
                 markActiveIfVm(mem, num_pages);
             }
         }
@@ -279,6 +300,7 @@ public:
             mem = vm_region_->allocatePages(np);
             if (mem) {
                 num_pages = np;
+                ldiag::block("alloc-region", mem, num_pages, tick_.load(), page_states_, vm_region_, true);
                 markActiveIfVm(mem, num_pages);
             }
         }
@@ -364,6 +386,7 @@ public:
                 if (g_any_page_compressed.load(std::memory_order_relaxed))
                     vm::commitPages(base, num_pages * kPageSize);
                 vm::uffdZeroFill(base, num_pages * kPageSize);
+                ldiag::block("free-cache", base, num_pages, now, page_states_, vm_region_, false);
                 if (cache_.push(span, num_pages, now)) return;
             }
             vm_region_->releasePages(base, num_pages);
